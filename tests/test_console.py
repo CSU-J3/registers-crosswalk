@@ -397,18 +397,7 @@ def test_pinning_the_same_document_twice_is_refused_in_the_cli_s_words(client):
     assert len(client.console.archive_fn.calls) == before
 
 
-@pytest.fixture
-def uscode_verified(monkeypatch):
-    """uscode as it shipped from 2026-10-20 to 2026-12-29: verified. Moving its fallback reset it
-    until a live `check` reads the four pins through the new address, and the console refuses to
-    pin through an unverified fetcher. These tests are about what happens once it may."""
-    from registers_crosswalk.fetchers import uscode
-
-    monkeypatch.setattr(uscode, "VERIFIED", True)
-    monkeypatch.setattr(uscode, "VERIFIED_AT", date(2026, 10, 20))
-
-
-def test_the_console_refuses_a_second_pin_of_an_unchanged_section(tmp_path, uscode_verified):
+def test_the_console_refuses_a_second_pin_of_an_unchanged_section(tmp_path):
     """The other duplicate rule, the one only `same_document_of` can catch.
 
     The currency date moves, so the URL rule waves the second pin through; the section was never
@@ -448,7 +437,7 @@ def test_the_console_refuses_a_second_pin_of_an_unchanged_section(tmp_path, usco
         thread.join(timeout=5)
 
 
-def test_a_uscode_pin_is_archived_even_when_the_body_says_otherwise(tmp_path, uscode_verified):
+def test_a_uscode_pin_is_archived_even_when_the_body_says_otherwise(tmp_path):
     """REQUIRES_ARCHIVE outranks the checkbox: the console forces it rather than refusing."""
     (tmp_path / "sources").mkdir()
     page = (FIXTURES / "uscode_page_title1_section1_2026-09-18.html").read_bytes()

@@ -1478,6 +1478,11 @@ def test_courtlistener_stamps_its_live_run_onto_every_record():
         (federalregister, date(2026, 9, 18)),
         # manual: no field mapping exists to be wrong, so nothing to exercise.
         (manual, date(2026, 9, 17)),
+        # uscode: the undated fallback reset it; a live `check` of xr_src_0005, 0024, 0056 and 0064
+        # through it on 2026-12-30 (UTC), after each pinned address answered 404, verified it
+        # again. Its mint path was last run live on 2026-09-19, a scratch `add --title 52
+        # --section 30116 --archive`, the first capture through the keyed SPN2 path.
+        (uscode, date(2026, 12, 30)),
         # courtlistener: a scratch `add --cluster-id 1481640 --archive` on 2026-09-20 (UTC), the
         # first run with a token in this tree. It corrected two things — see the module docstring.
         (courtlistener, date(2026, 9, 20)),
@@ -1507,17 +1512,9 @@ def test_unexercised_fetchers_ship_unverified(unverified_fetcher):
     from registers_crosswalk.fetchers import NAMES, get
 
     unverified = [n for n in NAMES if not get(n).VERIFIED]
-    assert unverified == ["uscode", unverified_fetcher.NAME]
+    assert unverified == [unverified_fetcher.NAME]
     assert unverified_fetcher.VERIFIED is False
     assert unverified_fetcher.VERIFIED_AT is None
-
-
-def test_uscode_ships_unverified_since_its_fallback_moved():
-    # Verified by live `check`s through the temporary address on 2026-10-19 and 2026-10-20 (UTC).
-    # Moving the fallback to the undated address, and reading it after a 404 or a 410, reset it
-    # until a live `check` of the four pins reads them through the new address.
-    assert uscode.VERIFIED is False
-    assert uscode.VERIFIED_AT is None
 
 
 def test_the_stamp_reaches_the_minted_record(unverified_fetcher):

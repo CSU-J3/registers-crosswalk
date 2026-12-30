@@ -43,8 +43,10 @@ addresses were down.
 
 From 2026-10-26 every pinned address answered HTTP 404, which `check` took as the answer, so the
 temporary address went unread for nine weeks. The fallback moved to the undated address
-(`FALLBACK`), and `check` reads it after a 404 or a 410 as well. That edit reset VERIFIED again,
-until a live `check` of the four pins reads them through it.
+(`FALLBACK`), and `check` reads it after a 404 or a 410 as well. That edit reset VERIFIED again.
+A live `check` on 2026-12-30 (UTC) read §§ 30116, 30118, 30111 and 30106 through it after each
+pinned address answered 404, and all four read their pins' values. spec() and the mint path were
+not changed.
 
 For a citation that must be byte-stable, pin the signed annual edition through the `govinfo`
 fetcher instead (`USCODE-{year}-title{t}`).
@@ -68,13 +70,13 @@ DRIFT_KEY = "last_amended"
 # `add uscode --title 52 --section 30116 --archive` outside the repo, which read the currency
 # sentence "laws in effect on September 18, 2026" and the § 30116 source credit ending
 # Dec. 16, 2014. The committed xr_src_0005 carries the same drift_value. Any further edit to spec()
-# or its parsing resets this to False — see the convention in docs/operations.md. The fallback
-# below was such an edit, and reading it on a 5xx another; the live `check` of 2026-10-20 (UTC)
-# through it was the run dated here. Moving the fallback to the undated address, and reading it on
-# a 404 or a 410, was a third edit, so this is False until a live `check` reads the four pins
-# through the new address.
-VERIFIED = False
-VERIFIED_AT = None
+# or its parsing resets this to False — see the convention in docs/operations.md. The fallback to
+# the OLRC's temporary address was such an edit, and reading it on a 5xx another; a live `check`
+# through it on 2026-10-20 (UTC) verified it again. Moving the fallback to the undated address
+# below, and reading it on a 404 or a 410, was a third edit; the live `check` of the four pins
+# through it on 2026-12-30 (UTC) is the run dated here.
+VERIFIED = True
+VERIFIED_AT = date(2026, 12, 30)
 # The canonical URL has no version axis: it serves whatever OLRC currently publishes. Once the
 # section is amended, nothing can reproduce the pinned text except the archive copy, so a pin
 # without one is refused rather than written and regretted.

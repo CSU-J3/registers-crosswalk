@@ -1045,7 +1045,14 @@ the pinned address's answer, `the pinned address: HTTPError: HTTP Error 404: Not
 dead address stays visible on the status page. A 403, a timeout, DNS and a refused connection are
 still the answer as they came, with no second read. The canonical URLs, drift keys and values of
 `0005`, `0024`, `0056` and `0064` are unchanged. The edit reset `VERIFIED` to False and
-`VERIFIED_AT` to None; a live `check` of the four pins through the new address sets them again.
+`VERIFIED_AT` to None.
+
+The undated fallback was verified live on 2026-12-30 (UTC). A live `check --only` of each of
+the four pins, from 21:44 to 21:46 UTC, found every pinned address answering HTTP 404 and read the
+section at its undated address: §§ 30116, 30118, 30111 and 30106, each page stating "laws in
+effect through Public Law 119-162 (December 17, 2026), except for Public Law 119-155". Each read
+its pin's value (2014-12-16, 2002-03-27, 2002-10-29, 1997-10-10) and exited 0. `VERIFIED_AT` is
+2026-12-30. `spec()` and the mint path were not changed.
 
 **The signed annual edition is pinned beside it, as `xr_src_0014`.** `xr_src_0005` is the prelim
 text: its URL serves only the current version, which is why its drift key had to be redesigned

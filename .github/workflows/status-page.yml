@@ -4,11 +4,13 @@ name: status-page
 # The page is GENERATED, never committed: `build/` is gitignored, and this job is the only thing
 # that ever produces the HTML. Nothing here writes to the repository.
 #
-# The job runs the drift check and then builds the page from its JSON, so the published page and
-# this run's red/green always agree. The check step is `continue-on-error` and its exit code is
-# carried to the LAST step, which exits with it — so a drifted pin still publishes a page that
-# says so, and still fails the run. Swallowing that code would publish a red page under a green
-# check, which is the one outcome that would make the page worth less than nothing.
+# The job runs the drift check and then builds the page from its JSON. The page shows every
+# verdict, known findings (data/acknowledged.json) included, and sources-drift carries their alarm:
+# it exits with `pin check`'s code, which counts only the findings no entry acknowledges. So this
+# job goes red only for its own work, a failed install, build, configure, upload or deploy step.
+# Until 2026-12-29 it re-raised the check's code at a last step as well, and every drifted pin
+# turned two badges red, this one and sources-drift's, for one finding. The check step stays
+# `continue-on-error`, so its verdicts still reach the page whatever it exits with.
 #
 # `sources-drift.yml` stays the proven weekly check, and its red badge keeps its meaning. This
 # job's schedule sits twenty minutes behind that cron so the page is rebuilt just after the check
@@ -45,8 +47,8 @@ name: status-page
 # pin on an api.data.gov host would take is under "Source API keys" in docs/operations.md.
 # COURTLISTENER_TOKEN is an optional repo secret, unset, passed for the same reason
 # `sources-drift` passes it: without it, a pin that needs it reports KEY_MISSING, which is a grey
-# pill on the page and exit 2 here. Nothing in this job archives, so the Wayback keys are not
-# needed and are deliberately absent.
+# pill on the page and exit 2 in sources-drift. Nothing in this job archives, so the Wayback keys
+# are not needed and are deliberately absent.
 #
 # One-time setup: repo Settings -> Pages -> Source must be "GitHub Actions" or the deploy step
 # fails. Nothing else needs fixing when it does.
@@ -121,7 +123,8 @@ jobs:
           else:
               for r in json.loads(path.read_text(encoding="utf-8")):
                   detail = " ".join((r.get("detail") or "").split())
-                  print(f"{r['xr_id']}  {r['status'].upper():<12}  {detail}".rstrip())
+                  known = " KNOWN" if r.get("acknowledged") else ""
+                  print(f"{r['xr_id']}  {r['status'].upper() + known:<12}  {detail}".rstrip())
           EOF
 
       - name: Fetch the newest archive check's verdicts
@@ -165,17 +168,3 @@ jobs:
           path: build/status
       - id: deploy
         uses: actions/deploy-pages@v5
-
-      - name: Exit with the drift check's code
-        # `always()`, because without it any failure above SKIPS this step and the drift verdict is
-        # never re-raised. Not hypothetical: the first run on main failed at `configure-pages`
-        # (Pages was not yet switched on) and steps 8-10 were skipped, so the check's code went
-        # unread. That run was still red, but red for the Pages reason — and a run with a drifted
-        # pin AND a Pages problem would have reported only the Pages one. The check's answer is
-        # what this job exists to carry, so it is re-raised whatever became of the deploy; a deploy
-        # failure still fails the run on its own account.
-        #
-        # On a cancelled run this fires with an empty `code` and `exit` returns 0. Harmless: a
-        # cancelled run is never reported as passing, so there is no path to a misleading green.
-        if: always()
-        run: exit ${{ steps.check.outputs.code }}

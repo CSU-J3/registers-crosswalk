@@ -5,7 +5,7 @@ that resolves inside the repo root, and a `Source` holds only facts about the do
 (where it lives, when it was fetched, what it hashes to, who published it, when). Blobs live in the
 consuming project or in the archive copy; the artifact hash verifies either.
 
-CLI: `python -m registers_crosswalk.pin {add,archive,note,search,check,blobs,ledger}`.
+CLI: `python -m registers_crosswalk.pin {add,archive,note,rekey,search,check,blobs,ledger}`.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ from .models import (
     DriftKey,
     Fetcher,
     Grade,
+    KnownFinding,
     Source,
     XrModel,
     check_public_url,
@@ -575,10 +576,11 @@ class ExpectedDrift:
         return cls(source.fetcher, source.artifact.drift_key, source.artifact.drift_value)
 
     def value_of(self, body: bytes) -> str:
-        """The drift value the pin's own fetcher reads from `body`. Raises what the fetcher does."""
+        """The drift value the pin's own fetcher reads from `body`, for the pin's own drift key.
+        Raises what the fetcher does."""
         from . import fetchers
 
-        return fetchers.drift_value(self.fetcher, body)
+        return fetchers.drift_value(self.fetcher, body, self.drift_key)
 
 
 # `unreadable` is a capture served at its timestamp that the pin's fetcher could not read (a prelim
@@ -1322,6 +1324,14 @@ def _server_error(exc: OSError) -> bool:
     return isinstance(exc, urllib.error.HTTPError) and 500 <= exc.code <= 599
 
 
+def _gone(exc: OSError) -> bool:
+    """Whether a failed fetch is the server saying the address itself is gone, 404 or 410: the
+    case a second address for the same document exists for. Observed from 2026-10-26: all four
+    pinned uscode addresses answered HTTP 404 every week, while the site served the sections at
+    its undated addresses."""
+    return isinstance(exc, urllib.error.HTTPError) and exc.code in (404, 410)
+
+
 DriftStatus = Literal["ok", "fixed", "drift", "amended", "key_missing", "fetch_failed", "error"]
 
 # What `check` says about a pin read from one Wayback capture (`wayback`), instead of fetching it.
@@ -1373,6 +1383,9 @@ class DriftReport(XrModel):
     # the only surviving evidence that the old text existed, and it cannot tell you what it said.
     # Same exit code, very different situation, so the row says which.
     archived: bool = True
+    # Set when an entry of data/acknowledged.json matches this finding: it still prints and keeps
+    # its status, and the exit code leaves it out (`acknowledged.py`).
+    acknowledged: KnownFinding | None = None
 
 
 def check_all(
@@ -1433,13 +1446,20 @@ _ARCHIVE_CONNECT_TIMEOUT = 10.0
 # This many unanswered requests in a row end a round, and the next round starts with the entries
 # it didn't reach. Twenty timeouts would say no more about an outage than three do.
 _ARCHIVE_UNREACHABLE_STOP = 3
-# The check's own budget, from its start, on the clock it is given. The spec alone could outrun
-# the job: three rounds stretched to ten minutes fill 30. So no wait is taken that would end past
-# the budget, whether it spaces the rounds or honours a Retry-After, on a capture or on a CDX
-# read; the entries still pending are UNCHECKED with the reason (LOST where a sample was already a
-# mismatch), and the run ends on its own verdicts. archives.yml's timeout-minutes: 30 is the
-# backstop behind it, not the plan.
+# The check keeps two budgets, on the clock it is given, and takes no wait that would end past the
+# one in force, whether it spaces the rounds or honours a Retry-After, on a capture or on a CDX
+# read. The first pass has 25 minutes from the start: when they run out it ends there, and the
+# entries it didn't reach go first in the resample rounds. The resample rounds and the CDX reads
+# then have 20 minutes from the first pass's end. Until 2026-12-29 one budget covered both: on
+# 2026-12-28 the first pass over 149 captures took 21 of its 25 minutes, round 2's five-minute wait
+# would have ended past it, and two captures that answered not_served once stayed UNCHECKED.
+# Three 300 s waits plus the reads don't fit in 15 minutes, since the third wait would end past
+# them; 20 leaves room for all three and for the listing. What is still pending when a budget
+# runs out is UNCHECKED with the reason (LOST where a sample was already a mismatch), and the run
+# ends on its own verdicts. archives.yml's timeout-minutes: 60 is the backstop behind both, not
+# the plan.
 _ARCHIVE_BUDGET = 25 * 60.0
+_RESAMPLE_BUDGET = 20 * 60.0
 
 ArchiveStatus = Literal["ok", "lost", "missing", "unchecked", "not_checkable"]
 _ARCHIVE_LABELS: dict[str, str] = {
@@ -1452,7 +1472,9 @@ _ARCHIVE_LABELS: dict[str, str] = {
 # status -> exit code. The strongest finding wins, which is NOT numeric order: 5 > 6 > 7 > 0. It
 # inverts the drift check's precedence on purpose. A LOST rests on an answer Wayback gave about
 # that capture, so an outage elsewhere in the run doesn't weaken it; a MISSING rests on several;
-# an UNCHECKED on none.
+# an UNCHECKED on none. `check --archives` exits 7 only for WAYBACK UNREACHABLE, no answer about
+# any capture: a run whose only findings are UNCHECKED, with Wayback answering, exits 0 and names
+# them in one `::warning::` line. A known finding (data/acknowledged.json) counts for nothing.
 EXIT_ARCHIVE_LOST = 5
 EXIT_ARCHIVE_MISSING = 6
 EXIT_ARCHIVE_UNCHECKED = 7
@@ -1486,6 +1508,8 @@ class ArchiveReport(XrModel):
     status: ArchiveStatus
     detail: str
     samples: list[ArchiveSample]
+    # As on DriftReport: a known finding, left out of the exit code.
+    acknowledged: KnownFinding | None = None
 
 
 class _OutOfBudget(Exception):
@@ -1528,6 +1552,10 @@ class _Paced:
         self._asked, self._rested = True, 0.0
         return fn(*args)
 
+    def restart(self, budget: float) -> None:
+        """A new budget, from now: the resample rounds' own, once the first pass has ended."""
+        self._deadline = self._clock() + budget
+
 
 @dataclass
 class _ArchiveEntry:
@@ -1547,10 +1575,19 @@ class _ArchiveEntry:
         return self.copy.url[m.end() :] if m else self.copy.url
 
 
+def bytes_vary(source: Source) -> bool:
+    """Whether a pin's bytes vary from one request to the next, so none could be kept that hash to
+    it: a U.S. Code prelim (`last_amended`), whose page carries per-request session data. Such a
+    pin is record-only, left out of the manifest and of `pin blobs`, and its capture is its only
+    preservation copy. A `text_and_links` pin is not one: its pinned bytes were kept and hash to
+    its artifact, and only their markup churns on the live page."""
+    return source.artifact.drift_key == "last_amended"
+
+
 def _only_copy(source: Source, *, repairable: bool) -> str:
     """What a LOST or MISSING detail adds for a U.S. Code prelim, whose capture is all there is.
     The clause about `--repair` goes only where repair has a listing to search."""
-    if source.artifact.drift_key == "sha256":
+    if not bytes_vary(source):
         return ""
     note = " This capture is the pin's only preservation copy (`pin blobs` leaves prelims out)"
     if not repairable:
@@ -1653,6 +1690,7 @@ def check_archives(
     clock: Callable[[], float] | None = None,
     budget: float = _ARCHIVE_BUDGET,
     on_429: Callable[[str], None] | None = None,
+    resample_budget: float = _RESAMPLE_BUDGET,
 ) -> list[ArchiveReport]:
     """Check every entry of every source's `archives`, and return one report each, in order.
 
@@ -1663,10 +1701,13 @@ def check_archives(
     in any sample, is ok, and it isn't sampled again. Three unanswered in a row end a round, and
     the next round starts with the entries that one didn't reach, so failures at the front of the
     list can't keep the rest from being asked. After the last round, the verdicts the samples
-    decide come first, then the CDX listing is read for each entry it decides. No wait is taken
-    that would end past `budget` seconds from the start, on `clock` (`time.monotonic`, looked up
-    at call time): what is pending then is UNCHECKED, with the reason, or LOST where a sample was
-    already a mismatch. `on_final` hears each
+    decide come first, then the CDX listing is read for each entry it decides. The first pass has
+    `budget` seconds from the start, on `clock` (`time.monotonic`, looked up at call time), and
+    ends where they run out, the entries it didn't reach going first in the next round. The
+    resample rounds and the listing have `resample_budget` seconds from the first pass's end. No
+    wait is taken that would end past the budget in force: what is pending when the resample
+    budget runs out is UNCHECKED, with the reason, or LOST where a sample was already a mismatch.
+    `on_final` hears each
     report as soon as it is final, so a run cut short by the job's timeout has already said what
     it reached. With `on_429` (`--stop-on-429`), the first 429, on a capture or on a CDX read,
     ends the run there instead of being waited out: nothing more is asked, what is pending is cut
@@ -1768,28 +1809,40 @@ def check_archives(
                     else f"budget spent before round {n + 1}",
                 )
             unanswered_in_a_row, retry_afters, asked = 0, [], 0
-            for entry in order:
-                if unanswered_in_a_row >= _ARCHIVE_UNREACHABLE_STOP:
-                    break  # the rest wait for the next round, which starts with them
-                paced.ready(f"budget spent in round {n + 1}")
-                asked += 1
-                expected = ExpectedDrift.of(entry.source)
-                check = _check_attached(entry.copy, expected, capture_fn=fetch)
-                entry.samples.append(check)
-                if check.retry_after is not None:  # a 429
-                    end_at_429(entry)
-                if check.status == "unreachable":
-                    unanswered_in_a_row += 1
-                    if check.retry_after is not None:
-                        retry_afters.append(check.retry_after)
-                else:
-                    unanswered_in_a_row = 0
-                if check.status == "ok":
-                    earlier = ", ".join(s.status for s in entry.samples[:-1])
-                    after = f", on sample {len(entry.samples)} after {earlier}" if earlier else ""
-                    settle(entry, "ok", check.detail + after)
+            try:
+                for entry in order:
+                    if unanswered_in_a_row >= _ARCHIVE_UNREACHABLE_STOP:
+                        break  # the rest wait for the next round, which starts with them
+                    paced.ready(f"budget spent in round {n + 1}")
+                    asked += 1
+                    expected = ExpectedDrift.of(entry.source)
+                    check = _check_attached(entry.copy, expected, capture_fn=fetch)
+                    entry.samples.append(check)
+                    if check.retry_after is not None:  # a 429
+                        end_at_429(entry)
+                    if check.status == "unreachable":
+                        unanswered_in_a_row += 1
+                        if check.retry_after is not None:
+                            retry_afters.append(check.retry_after)
+                    else:
+                        unanswered_in_a_row = 0
+                    if check.status == "ok":
+                        earlier = ", ".join(s.status for s in entry.samples[:-1])
+                        after = (
+                            f", on sample {len(entry.samples)} after {earlier}" if earlier else ""
+                        )
+                        settle(entry, "ok", check.detail + after)
+            except _RateLimited:
+                raise
+            except _OutOfBudget:
+                if n:
+                    raise
+                # The first pass ran out its own budget and ends here. The entries it didn't
+                # reach go first in round 2, inside the resample budget.
             order = order[asked:] + order[:asked]
             round_wait = min(_ARCHIVE_ROUND_WAIT_MAX, max([_ARCHIVE_ROUND_WAIT, *retry_afters]))
+            if n == 0:
+                paced.restart(resample_budget)
     except _OutOfBudget as spent:
         cut_short(entries, str(spent))
         return [entry.report for entry in entries if entry.report is not None]
@@ -1819,9 +1872,15 @@ def check_archives(
 
 
 def _archive_line(report: ArchiveReport) -> str:
-    """`pin check`'s layout, with a label column wide enough for ARCHIVE-MISSING."""
+    """`pin check`'s layout, with a label column wide enough for ARCHIVE-MISSING. A known finding
+    prints KNOWN after its label, and a line saying since and until when."""
     label = _ARCHIVE_LABELS[report.status]
-    return f"{label:<15} {report.xr_id}  {report.citation}\n{'':16}{report.detail}"
+    if report.acknowledged is not None:
+        label += " KNOWN"
+    line = f"{label:<15} {report.xr_id}  {report.citation}\n{'':16}{report.detail}"
+    if report.acknowledged is not None:
+        line += f"\n{'':16}{_known_line(report.acknowledged)}"
+    return line
 
 
 def check(
@@ -1832,10 +1891,10 @@ def check(
 
     A 200 that is not the document at all by its marks (`_not_the_document`) is `fetch_failed`
     too, with a detail that names what was served, and nothing is parsed out of it. Where the
-    fetcher knows a second address for the document (uscode: the OLRC's temporary format), that
-    address is read once instead, as it is when the pinned address answers HTTP 5xx, and the
-    report's detail says so. Any other transport failure is the answer as it came: a 404, a
-    timeout, DNS, a refused connection.
+    fetcher knows a second address for the document (uscode: the section's undated address), that
+    address is read once instead, as it is when the pinned address answers HTTP 5xx, 404 or 410,
+    and the report's detail says so. Any other transport failure is the answer as it came: a 403,
+    a timeout, DNS, a refused connection.
 
     Compares the fetcher's own drift key, not always the hash: uscode.house.gov re-renders its
     markup, so for those sources the parsed "laws in effect on" date is the signal. For eCFR
@@ -1871,8 +1930,8 @@ def check(
         # One pin's bad record is that pin's error, not the end of the run.
         return DriftReport(**base, status="error", detail=f"{type(exc).__name__}: {exc}")
     secret = fetchers.credential(source.fetcher, env)
-    # A fetcher may know a second address for the same document (uscode: the OLRC's temporary
-    # format). It is read once when the pinned address does not serve the document, and the
+    # A fetcher may know a second address for the same document (uscode: the section's undated
+    # address). It is read once when the pinned address does not serve the document, and the
     # report says so; without one, what the pinned address did is the answer.
     fallback = fetchers.fallback_url(source.fetcher, source.canonical_url)
     pinned: str | None = None
@@ -1884,8 +1943,9 @@ def check(
         body, media_type = fetch(url, headers)
     except _TRANSPORT as exc:
         # A 5xx is the server failing at that address, and the second address may not share it.
-        # Anything else (a 404, a timeout, DNS, a refused connection) is the answer as it came.
-        if fallback is None or not _server_error(exc):
+        # A 404 or a 410 says the address itself is gone, which is what the second one is for.
+        # Anything else (a 403, a timeout, DNS, a refused connection) is the answer as it came.
+        if fallback is None or not (_server_error(exc) or _gone(exc)):
             return DriftReport(**base, status="fetch_failed", detail=_failure(exc, secret))
         pinned = f"the pinned address: {_failure(exc, secret)}"
     except Exception as exc:
@@ -1913,7 +1973,7 @@ def check(
         said = f", which states {stated}" if stated else ""
         via = _quoted(f"read at the fallback address {fallback}{said}; {pinned}", secret)
     try:
-        actual = fetchers.drift_value(source.fetcher, body)
+        actual = fetchers.drift_value(source.fetcher, body, source.artifact.drift_key)
     except Exception as exc:
         detail = f"{type(exc).__name__}: {exc}"
         return DriftReport(**base, status="error", detail=f"{detail}; {via}" if via else detail)
@@ -2014,10 +2074,11 @@ def to_record_line(source: Source) -> str:
     """One line of the record: every pin's sha256 with its id, fetch time, drift key and citation.
 
     The record is what was pinned; the manifest is what can be re-obtained and checked. A pin whose
-    drift key is not `sha256` (a U.S. Code prelim, whose page varies per request) is in the record
-    and marked `record-only`, because its bytes exist nowhere and no manifest line could verify.
+    bytes vary per request (`bytes_vary`: a U.S. Code prelim) is in the record and marked
+    `record-only`, because its bytes exist nowhere and no manifest line could verify. Every other
+    pin, a `text_and_links` one included, is marked `manifest`.
     """
-    kind = "manifest" if source.artifact.drift_key == "sha256" else "record-only"
+    kind = "record-only" if bytes_vary(source) else "manifest"
     fetched = source.artifact.fetched_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     return (
         f"{source.artifact.sha256}  {source.xr_id}  {fetched}  {source.artifact.drift_key}  "
@@ -2048,9 +2109,10 @@ class BlobReport:
     name: str
     status: BlobStatus
     detail: str | None = None
-    # A pin whose drift key is not its hash never promised the same bytes twice: uscode's prelim
-    # pages carry per-request session tokens, so they cannot hash to the pin, and their Wayback copy
-    # is their preservation copy. Such a mismatch is reported, but it is not a failure.
+    # A pin whose bytes vary per request (`bytes_vary`) never promised the same bytes twice:
+    # uscode's prelim pages carry per-request session tokens, so they cannot hash to the pin, and
+    # their Wayback copy is their preservation copy. Such a mismatch is reported, but it is not a
+    # failure. A `text_and_links` pin's is one: its bytes are checked by its artifact's sha256.
     expected: bool = False
 
 
@@ -2098,7 +2160,7 @@ def _keep_blob(source: Source, target: Path, base: Mapping[str, str], body: byte
     """Write `body` to `target` if it hashes to the pin; if not, write nothing and say so."""
     actual = sha256_hex(body)
     if actual != source.artifact.sha256:
-        expected = source.artifact.drift_key != "sha256"
+        expected = bytes_vary(source)
         detail = f"expected {source.artifact.sha256}, got {actual}"
         if expected:
             detail += "; its bytes vary per request, so its Wayback copy is its preservation copy"
@@ -2646,6 +2708,92 @@ def note_source(xr_id: str, text: str, *, data_dir: Path) -> AddOutcome:
     )
 
 
+REKEY_KEY: DriftKey = "text_and_links"
+
+
+def rekey_source(xr_id: str, *, blob_dir: Path, data_dir: Path) -> AddOutcome:
+    """Re-key a pinned HTML page to `text_and_links`, offline, from its pinned bytes.
+
+    For a `manual` HTML pin whose markup churns while its text holds. The bytes are the pin's own
+    file in `blob_dir`, under its manifest name or its sha256 name, refused unless they hash to the
+    record's `artifact.sha256`; nothing is fetched. Two fields change, `drift_key` and
+    `drift_value`, and nothing else in the file: `sha256`, `byte_length` and `fetched_at` stay, so
+    the pin keeps its manifest line and `pin blobs` still checks its bytes by their hash.
+    """
+    from .fetchers import manual
+
+    try:
+        folder = _check_blob_dir(blob_dir)
+    except ValueError as exc:
+        return AddOutcome(status="refused", message=str(exc))
+    xw = Crosswalk(data_dir)
+    source = xw.sources.get(xr_id)
+    if source is None:
+        return AddOutcome(status="refused", message=f"unknown source {xr_id!r}")
+    artifact = source.artifact
+    if source.fetcher != "manual":
+        return AddOutcome(
+            status="refused",
+            message=f"{xr_id} is a {source.fetcher} pin; only manual pins take {REKEY_KEY}",
+        )
+    if bytes_vary(source):
+        return AddOutcome(status="refused", message=f"{xr_id}'s bytes vary per request")
+    names = (manifest_name(source), f"{artifact.sha256}{_extension(artifact.media_type, '')}")
+    held = next((folder / n for n in names if (folder / n).is_file()), None)
+    if held is None:
+        return AddOutcome(
+            status="refused", message=f"{xr_id}: neither {' nor '.join(names)} is in {folder}"
+        )
+    body = held.read_bytes()
+    got = sha256_hex(body)
+    if got != artifact.sha256:
+        return AddOutcome(
+            status="refused",
+            message=(
+                f"{xr_id}: {held} hashes {got}, not the pin's {artifact.sha256}; nothing changed"
+            ),
+        )
+    value = manual.text_and_links(body)
+    if artifact.drift_key == REKEY_KEY and artifact.drift_value == value:
+        return AddOutcome(
+            status="unchanged", message=f"{xr_id} is already keyed {REKEY_KEY} {value}"
+        )
+
+    rekeyed = artifact.model_copy(update={"drift_key": REKEY_KEY, "drift_value": value})
+    try:
+        updated = source.model_copy(update={"artifact": rekeyed})
+        updated = Source.model_validate(updated.model_dump())
+        check_source_invariants({**xw.sources, xr_id: updated}, xw.nodes)
+    except ValueError as exc:
+        return AddOutcome(status="refused", message=str(exc))
+
+    path = _sources_dir(data_dir) / f"{xr_id}.json"
+    # Read, touch two keys, write, as `note_source` does.
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["artifact"]["drift_key"] = REKEY_KEY
+    record["artifact"]["drift_value"] = value
+    path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return AddOutcome(
+        status="written",
+        message=f"rekeyed {xr_id}: drift key {REKEY_KEY}, drift value {value}, from {held}",
+        source=updated,
+        path=path,
+    )
+
+
+def _cmd_rekey(
+    args: argparse.Namespace, fetch: FetchFn, archive_fn: ArchiveFn, sleep_fn: SleepFn
+) -> int:
+    """argparse in, exit code out. The guards and the write live in `rekey_source`."""
+    del fetch, archive_fn, sleep_fn  # offline: the pinned bytes are read, nothing is fetched
+    outcome = rekey_source(args.xr_id, blob_dir=args.blob_dir, data_dir=args.data_dir)
+    if outcome.status == "refused":
+        print(outcome.message, file=sys.stderr)
+        return 1
+    print(outcome.message)
+    return 0
+
+
 def _cmd_add(
     args: argparse.Namespace, fetch: FetchFn, archive_fn: ArchiveFn, sleep_fn: SleepFn
 ) -> int:
@@ -2771,12 +2919,21 @@ def _cmd_check_archives(args: argparse.Namespace, sleep_fn: SleepFn) -> int:
         # liveness, and a superseded pin's capture is still what its ledger entry cites.
         targets = sorted((s for s in xw.sources.values() if s.archives), key=lambda s: s.xr_id)
 
+    try:
+        entries = _acknowledged_entries(args, xw)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    from . import acknowledged
+
+    today = _today()
     # With --json, stdout carries the JSON and nothing else, so `archives.yml` can keep it for the
     # status page; the lines a reader follows go to stderr instead, each as soon as it is final, and
     # the run's log reads the same either way.
     log = sys.stderr if args.json else sys.stdout
 
     def show(report: ArchiveReport) -> None:
+        [report], _ = acknowledged.apply_archives([report], entries, today)
         print(_archive_line(report), file=log, flush=True)
 
     ended: list[str] = []  # with --stop-on-429, the 429 that ended the run, if one did
@@ -2794,24 +2951,49 @@ def _cmd_check_archives(args: argparse.Namespace, sleep_fn: SleepFn) -> int:
         on_final=show,
         on_429=ended.append if args.stop_on_429 else None,
     )
+    reports, unused = acknowledged.apply_archives(reports, entries, today)
     checkable = [r for r in reports if r.status != "not_checkable"]
     unreachable = bool(checkable) and all(
         s.status == "unreachable" for r in checkable for s in r.samples
     )
     if args.json:
         print(json.dumps([r.model_dump(mode="json") for r in reports], indent=2))
+    for entry in unused:
+        print(entry.unused_line(), file=log)
     counts = ", ".join(
         f"{sum(r.status == status for r in reports)} {label}"
         for status, label in _ARCHIVE_LABELS.items()
     )
     print(f"{len(reports)} attached capture(s): {counts}", file=log)
+    counted = [r for r in reports if r.acknowledged is None]
+    code = max(
+        (_ARCHIVE_EXIT_CODES[r.status] for r in counted), default=0, key=_ARCHIVE_EXIT_RANK.get
+    )
     if unreachable:
+        # No answer about any capture: the run checked nothing, which exit 7 says.
         print("WAYBACK UNREACHABLE", file=log)
+        code = EXIT_ARCHIVE_UNCHECKED
+    elif code == EXIT_ARCHIVE_UNCHECKED:
+        # UNCHECKED and nothing worse, with Wayback answering about at least one capture: a run
+        # that couldn't settle some captures, which says nothing against them. It ends green and
+        # names them in one warning, which GitHub shows as an annotation and a local log keeps as
+        # a line.
+        print(_unchecked_warning([r for r in counted if r.status == "unchecked"]), file=log)
+        code = 0
     if ended:
         print(f"ENDED: {ended[0]}", file=log)
-    return max(
-        (_ARCHIVE_EXIT_CODES[r.status] for r in reports), default=0, key=_ARCHIVE_EXIT_RANK.get
+    return code
+
+
+def _unchecked_warning(reports: Sequence[ArchiveReport]) -> str:
+    """One GitHub workflow command naming each UNCHECKED capture and why, on one line."""
+    named = ", ".join(
+        f"{r.xr_id} ({r.detail.replace('; its answers so far: ', '; ')})" for r in reports
     )
+    message = f"{len(reports)} capture(s) UNCHECKED: {named}"
+    # A workflow command's message escapes these three, or the runner cuts the line at them.
+    message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return f"::warning title=Archive check::{message}"
 
 
 def _cmd_check(
@@ -2842,7 +3024,15 @@ def _cmd_check(
     else:
         targets = _default_targets(xw)
 
+    try:
+        entries = _acknowledged_entries(args, xw)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    from . import acknowledged
+
     reports = check_all(list(targets), fetch=fetch, sleep_fn=sleep_fn)
+    reports, unused = acknowledged.apply_drift(reports, entries, _today())
     if args.json:
         print(json.dumps([r.model_dump(mode="json") for r in reports], indent=2))
     else:
@@ -2850,13 +3040,39 @@ def _cmd_check(
             label = r.status.upper()
             if r.status == "drift" and not r.archived:
                 label = "DRIFT unrecoverable (no archive)"
+            if r.acknowledged is not None:
+                label += " KNOWN"
             line = f"{label:<11} {r.xr_id}  {r.citation}"
             if r.detail:
                 line += f"\n            {r.detail}"
             elif r.status == "drift":
                 line += f"\n            expected {r.expected}, got {r.actual}"
+            if r.acknowledged is not None:
+                line += f"\n            {_known_line(r.acknowledged)}"
             print(line)
-    return max((_EXIT_CODES[r.status] for r in reports), default=0, key=_EXIT_RANK.get)
+    # With --json, stdout carries the JSON and nothing else.
+    for entry in unused:
+        print(entry.unused_line(), file=sys.stderr if args.json else sys.stdout)
+    counted = [r for r in reports if r.acknowledged is None]
+    return max((_EXIT_CODES[r.status] for r in counted), default=0, key=_EXIT_RANK.get)
+
+
+def _today() -> date:
+    """The run's UTC date, which an acknowledged finding's `expires` is compared with."""
+    return datetime.now(tz=UTC).date()
+
+
+def _known_line(known: KnownFinding) -> str:
+    return f"known since {known.since.isoformat()}, until {known.until.isoformat()}: {known.note}"
+
+
+def _acknowledged_entries(args: argparse.Namespace, xw: Crosswalk) -> list:
+    """The entries of `--acknowledged`, by default data/acknowledged.json beside `--data-dir`'s
+    sources. No file means none. A file that fails its checks ends the run before any request."""
+    from . import acknowledged
+
+    path = args.acknowledged or Path(args.data_dir) / acknowledged.FILE_NAME
+    return acknowledged.load(path, xw.sources)
 
 
 def _cmd_search(
@@ -2975,7 +3191,7 @@ def _cmd_ledger(
         # manifest wherever those bytes are kept. The rest are named on stderr, never dropped
         # silently; `--format record` lists them.
         for source in sources:
-            if source.artifact.drift_key == "sha256":
+            if not bytes_vary(source):
                 print(to_manifest_line(source))
             else:
                 print(
@@ -3051,6 +3267,21 @@ def _build_parser() -> argparse.ArgumentParser:
     note_parser.add_argument("xr_id", type=_src_id_arg, metavar="xr_src_NNNN")
     note_parser.add_argument("text", help="the plain-language label; replaces any existing one")
 
+    rekey_parser = sub.add_parser(
+        "rekey",
+        help="re-key a manual HTML pin to text_and_links from its pinned file (offline; only the "
+        "drift key and value move)",
+    )
+    rekey_parser.set_defaults(handler=_cmd_rekey)
+    rekey_parser.add_argument("xr_id", type=_src_id_arg, metavar="xr_src_NNNN")
+    rekey_parser.add_argument(
+        "--blob-dir",
+        type=Path,
+        required=True,
+        help="where the pin's file is kept, under its manifest or sha256 name; must be OUTSIDE "
+        "this repo",
+    )
+
     check_parser = sub.add_parser("check", help="re-fetch pinned documents and report drift")
     check_parser.set_defaults(handler=_cmd_check)
     check_parser.add_argument("--only", default=None, metavar="xr_src_NNNN")
@@ -3064,7 +3295,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--archives",
         action="store_true",
         help="re-verify every attached Wayback capture at its exact timestamp instead of "
-        "re-fetching documents: 0 ok, 5 lost, 6 missing, 7 unchecked; never writes, needs no key",
+        "re-fetching documents: 0 ok, or unchecked with a warning; 5 lost, 6 missing, 7 Wayback "
+        "unreachable; never writes, needs no key",
     )
     check_parser.add_argument(
         "--stop-on-429",
@@ -3073,6 +3305,14 @@ def _build_parser() -> argparse.ArgumentParser:
         'entries still pending are UNCHECKED, and the last line is "ENDED: 429 at xr_src_NNNN"',
     )
     check_parser.add_argument("--json", action="store_true")
+    check_parser.add_argument(
+        "--acknowledged",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="known findings, which print as KNOWN and leave the exit code out (default: "
+        "acknowledged.json in --data-dir)",
+    )
 
     search_parser = sub.add_parser("search", help="find a document's identifier by name or number")
     search_parser.set_defaults(handler=_cmd_search)

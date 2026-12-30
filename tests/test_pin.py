@@ -427,7 +427,7 @@ def test_a_maintenance_page_is_fetch_failed_not_error():
     # Not a section that lost its source credit, which is ERROR, a changed document: not the
     # section at all, so the check could not read the document. Exit 3, and the detail says what
     # was served.
-    # Both addresses serve it here: the pinned one, and the temporary one the check reads next.
+    # Both addresses serve it here: the pinned one, and the fallback the check reads next.
     served = _fetch(body=MAINTENANCE, media_type="text/html")
     report = check(_uscode_source(), fetch=served, env={})
     assert report.status == "fetch_failed"
@@ -435,7 +435,7 @@ def test_a_maintenance_page_is_fetch_failed_not_error():
     assert report.detail == (
         'the pinned address served text/html "Under Maintenance" (14,617 bytes), not the document: '
         "no section heading; the fallback address "
-        "https://uscode.house.gov/us/usc/119-118/t52/s30116/ served text/html "
+        "https://uscode.house.gov/us/usc/t52/s30116/ served text/html "
         '"Under Maintenance" (14,617 bytes), not the document: no section heading'
     )
 
@@ -502,9 +502,11 @@ def test_a_served_title_never_carries_the_key():
 
 # ------------------------------------------- uscode reads its fallback address while it is down
 
-# § 30116 at the OLRC's temporary address, as the fetcher's own request got it on 2026-10-19.
-TEMPORARY_PAGE = load_page("uscode_temporary_title52_section30116")
-TEMPORARY_URL = "https://uscode.house.gov/us/usc/119-118/t52/s30116/"
+# § 30116 as the OLRC's temporary address served it to the fetcher's own request on 2026-10-19,
+# standing in for what the undated fallback address serves: the same section page, one heading and
+# one source credit. The live undated page is read by a `check` from this machine, not here.
+FALLBACK_PAGE = load_page("uscode_temporary_title52_section30116")
+FALLBACK_URL = "https://uscode.house.gov/us/usc/t52/s30116/"
 MAINTENANCE_SERVED = (
     'the pinned address served text/html "Under Maintenance" (14,617 bytes), not the document: '
     "no section heading"
@@ -530,15 +532,15 @@ def _s30116() -> Source:
     )
 
 
-def _down(temporary=TEMPORARY_PAGE, pinned=MAINTENANCE):
+def _down(fallback=FALLBACK_PAGE, pinned=MAINTENANCE):
     """The pinned address serves `pinned`, House's maintenance page unless a test says otherwise,
-    and the temporary address `temporary`. Either may be an exception to raise. Records each URL
+    and the fallback address `fallback`. Either may be an exception to raise. Records each URL
     asked for."""
     calls = []
 
     def fetch(url, headers=None):
         calls.append(url)
-        answer = pinned if "view.xhtml" in url else temporary
+        answer = pinned if "view.xhtml" in url else fallback
         if isinstance(answer, BaseException):
             raise answer
         return answer, "text/html"
@@ -551,65 +553,96 @@ def _http(url, code, reason):
     return urllib.error.HTTPError(url, code, reason, {}, None)
 
 
-def test_a_down_section_is_read_at_its_temporary_address():
+def test_a_down_section_is_read_at_its_fallback_address():
     fetch = _down()
     report = check(_s30116(), fetch=fetch, env={})
     assert report.status == "ok"
     assert report.actual == "2014-12-16"
-    assert fetch.calls == [USCODE_URL, TEMPORARY_URL]
+    assert fetch.calls == [USCODE_URL, FALLBACK_URL]
     assert report.detail == (
-        f"read at the fallback address {TEMPORARY_URL}, which states laws in effect through "
+        f"read at the fallback address {FALLBACK_URL}, which states laws in effect through "
         f"Public Law 119-120 (October 7, 2026); {MAINTENANCE_SERVED}"
     )
 
 
-def test_an_amendment_read_at_the_temporary_address_is_drift():
-    amended = _append_to_source_credit(TEMPORARY_PAGE, b"; Pub. L. 119-40, Mar. 4, 2026")
+def test_an_amendment_read_at_the_fallback_address_is_drift():
+    amended = _append_to_source_credit(FALLBACK_PAGE, b"; Pub. L. 119-40, Mar. 4, 2026")
     report = check(_s30116(), fetch=_down(amended), env={})
     assert report.status == "drift"
     assert report.actual == "2026-03-04"
     assert report.detail.startswith(
-        f"expected 2014-12-16, got 2026-03-04; read at the fallback address {TEMPORARY_URL}"
+        f"expected 2014-12-16, got 2026-03-04; read at the fallback address {FALLBACK_URL}"
     )
 
 
-def test_a_temporary_page_without_its_source_credit_is_error_and_says_where_it_was_read():
-    gone = TEMPORARY_PAGE.replace(b'class="source-credit"', b'class="gone"', 1)
+def test_a_fallback_page_without_its_source_credit_is_error_and_says_where_it_was_read():
+    gone = FALLBACK_PAGE.replace(b'class="source-credit"', b'class="gone"', 1)
     report = check(_s30116(), fetch=_down(gone), env={})
     assert report.status == "error"
     assert "no source-credit element" in report.detail
-    assert f"read at the fallback address {TEMPORARY_URL}" in report.detail
+    assert f"read at the fallback address {FALLBACK_URL}" in report.detail
 
 
-def test_a_temporary_address_that_answers_404_is_fetch_failed():
-    gone = _http(TEMPORARY_URL, 404, "Not Found")
+def test_a_fallback_address_that_answers_404_is_fetch_failed():
+    gone = _http(FALLBACK_URL, 404, "Not Found")
     report = check(_s30116(), fetch=_down(gone), env={})
     assert report.status == "fetch_failed"
     assert report.detail == (
-        f"{MAINTENANCE_SERVED}; the fallback address {TEMPORARY_URL}: HTTPError: HTTP Error 404: "
+        f"{MAINTENANCE_SERVED}; the fallback address {FALLBACK_URL}: HTTPError: HTTP Error 404: "
         "Not Found"
     )
 
 
-def test_a_section_whose_pinned_address_answers_500_is_read_at_its_temporary_address():
+def test_a_section_whose_pinned_address_answers_500_is_read_at_its_fallback_address():
     # As §§ 30116, 30118 and 30106 did on 2026-10-19 and 2026-10-20: the server failing at that
-    # address, not a verdict on the section, so the temporary page is read and the detail says
+    # address, not a verdict on the section, so the fallback page is read and the detail says
     # what failed.
     fetch = _down(pinned=_http(USCODE_URL, 500, "Internal Server Error"))
     report = check(_s30116(), fetch=fetch, env={})
     assert report.status == "ok"
     assert report.actual == "2014-12-16"
-    assert fetch.calls == [USCODE_URL, TEMPORARY_URL]
+    assert fetch.calls == [USCODE_URL, FALLBACK_URL]
     assert report.detail == (
-        f"read at the fallback address {TEMPORARY_URL}, which states laws in effect through "
+        f"read at the fallback address {FALLBACK_URL}, which states laws in effect through "
         "Public Law 119-120 (October 7, 2026); the pinned address: HTTPError: HTTP Error 500: "
         "Internal Server Error"
     )
 
 
+@pytest.mark.parametrize(("code", "reason"), [(404, "Not Found"), (410, "Gone")])
+def test_a_section_whose_pinned_address_is_gone_is_read_at_its_fallback_address(code, reason):
+    # As all four pinned addresses answered 404 every week from 2026-10-26: the address is gone,
+    # which is the case the second address exists for. The detail keeps the dead address's answer.
+    fetch = _down(pinned=_http(USCODE_URL, code, reason))
+    report = check(_s30116(), fetch=fetch, env={})
+    assert report.status == "ok"
+    assert report.actual == "2014-12-16"
+    assert fetch.calls == [USCODE_URL, FALLBACK_URL]
+    assert report.detail == (
+        f"read at the fallback address {FALLBACK_URL}, which states laws in effect through "
+        f"Public Law 119-120 (October 7, 2026); the pinned address: HTTPError: HTTP Error {code}: "
+        f"{reason}"
+    )
+
+
+def test_a_404_at_both_addresses_is_fetch_failed_and_names_both():
+    fetch = _down(
+        fallback=_http(FALLBACK_URL, 404, "Not Found"),
+        pinned=_http(USCODE_URL, 404, "Not Found"),
+    )
+    report = check(_s30116(), fetch=fetch, env={})
+    assert report.status == "fetch_failed"
+    assert report.actual is None
+    assert fetch.calls == [USCODE_URL, FALLBACK_URL]
+    assert report.detail == (
+        "the pinned address: HTTPError: HTTP Error 404: Not Found; the fallback "
+        f"address {FALLBACK_URL}: HTTPError: HTTP Error 404: Not Found"
+    )
+
+
 def test_a_5xx_at_both_addresses_is_fetch_failed_and_names_both():
     fetch = _down(
-        temporary=_http(TEMPORARY_URL, 503, "Service Unavailable"),
+        fallback=_http(FALLBACK_URL, 503, "Service Unavailable"),
         pinned=_http(USCODE_URL, 500, "Internal Server Error"),
     )
     report = check(_s30116(), fetch=fetch, env={})
@@ -617,21 +650,22 @@ def test_a_5xx_at_both_addresses_is_fetch_failed_and_names_both():
     assert report.actual is None
     assert report.detail == (
         "the pinned address: HTTPError: HTTP Error 500: Internal Server Error; the fallback "
-        f"address {TEMPORARY_URL}: HTTPError: HTTP Error 503: Service Unavailable"
+        f"address {FALLBACK_URL}: HTTPError: HTTP Error 503: Service Unavailable"
     )
 
 
 @pytest.mark.parametrize(
     "exc",
     [
-        _http(USCODE_URL, 404, "Not Found"),  # the address is gone, which *is* a finding
         _http(USCODE_URL, 403, "Forbidden"),
+        _http(USCODE_URL, 401, "Unauthorized"),
         urllib.error.URLError(ConnectionRefusedError(10061, "refused")),
         urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed")),  # DNS
         TimeoutError("read timed out"),
+        urllib.error.URLError(TimeoutError("timed out")),
     ],
 )
-def test_no_fallback_read_when_the_pinned_address_fails_short_of_a_5xx(exc):
+def test_no_fallback_read_when_the_pinned_address_fails_short_of_a_5xx_404_or_410(exc):
     fetch = _down(pinned=exc)
     report = check(_s30116(), fetch=fetch, env={})
     assert report.status == "fetch_failed"
@@ -2581,11 +2615,11 @@ def test_a_verdict_the_samples_decide_is_not_held_behind_another_entrys_listing(
 
 @pytest.mark.parametrize(
     "retry_after, wait",
-    [("420", 420.0), (None, 60.0), ("0", 60.0), ("9999", 600.0)],
+    [("240", 240.0), (None, 60.0), ("0", 60.0)],
 )
 def test_a_429_in_the_last_round_is_honoured_before_the_listing_is_read(retry_after, wait):
-    """As long as it asked, up to the rounds' ten minutes; without a Retry-After (or with 0),
-    the minute `_retrying` waits in the same case."""
+    """As long as it asked, inside the resample budget; without a Retry-After (or with 0), the
+    minute `_retrying` waits in the same case."""
     wayback = _Wayback(
         {TS_D: [_not_found, _not_found, _not_found, _refused(429, retry_after)]},
         listings={FR_URL: []},
@@ -2594,6 +2628,23 @@ def test_a_429_in_the_last_round_is_honoured_before_the_listing_is_read(retry_af
     assert report.status == "missing"
     assert [s for kind, s in wayback.events if kind == "sleep"] == [300.0, 300.0, 300.0, wait]
     assert wayback.events[-1][0] == "cdx"
+
+
+@pytest.mark.parametrize("retry_after", ["420", "9999"])
+def test_a_429_in_the_last_round_asking_past_the_resample_budget_is_not_waited(retry_after):
+    """The three rounds end at 900 s of the 1,200 the resamples have; a wait of 420 s, or the ten
+    minutes a longer Retry-After is held to, would end past them, so the listing isn't read."""
+    wayback = _Wayback(
+        {TS_D: [_not_found, _not_found, _not_found, _refused(429, retry_after)]},
+        listings={FR_URL: []},
+    )
+    [report] = wayback.run(_archived(TS_D))
+    assert report.status == "unchecked"
+    assert report.detail.startswith(
+        f"Retry-After {retry_after} s exceeds the run's budget before the CDX listing"
+    )
+    assert [s for kind, s in wayback.events if kind == "sleep"] == [300.0, 300.0, 300.0]
+    assert not any(kind == "cdx" for kind, _ in wayback.events)
 
 
 def test_a_prelim_missing_with_an_empty_listing_does_not_promise_a_repair():
@@ -2635,7 +2686,17 @@ def test_a_timestamp_that_names_no_date_is_missing_with_its_age_unknown():
 
 
 def _no_wait_passes_the_budget(wayback):
-    return all(start + seconds <= pinmod._ARCHIVE_BUDGET for start, seconds in wayback.waits)  # noqa: SLF001
+    """No wait ends past the budget in force: the first pass's 25 minutes until its end, which the
+    first round wait (300 s or more) marks, then the resample rounds' 20 minutes from there."""
+    first_pass_end = next((start for start, s in wayback.waits if s >= 300.0), None)
+    for start, seconds in wayback.waits:
+        if first_pass_end is None or start < first_pass_end:
+            limit = pinmod._ARCHIVE_BUDGET  # noqa: SLF001
+        else:
+            limit = first_pass_end + pinmod._RESAMPLE_BUDGET  # noqa: SLF001
+        if start + seconds > limit:
+            return False
+    return True
 
 
 def test_a_cdx_retry_after_past_the_budget_is_not_waited_and_the_run_ends_on_its_own():
@@ -2664,11 +2725,13 @@ def test_a_cdx_retry_after_past_the_budget_is_not_waited_and_the_run_ends_on_its
 
 
 def test_a_round_that_would_start_past_the_budget_is_not_waited_for():
+    """Each request takes 500 s. The first pass ends at 500, so the resamples have until 1,700:
+    round 4's wait would end at 2,400."""
     wayback = _Wayback({TS_D: [_not_found]}, listings={FR_URL: []}, each_request_takes=500.0)
     [report] = wayback.run(_archived(TS_D))
     assert report.status == "unchecked"
     assert report.detail == (
-        "budget spent before round 3; its answers so far: not_served, not_served"
+        "budget spent before round 4; its answers so far: not_served, not_served, not_served"
     )
     assert _no_wait_passes_the_budget(wayback)
 
@@ -2684,29 +2747,30 @@ def test_no_request_starts_past_the_budget_even_after_a_wait_that_fit_it():
 
 
 def test_a_mismatch_cut_short_by_the_budget_is_still_lost():
-    """Another entry's 429 stretches the rounds past the budget. The entry already served at its
-    timestamp with other bytes stays LOST: Wayback's own answer about it, which more samples
-    wouldn't change. The one with no answer is UNCHECKED."""
+    """Another entry's 429 stretches the rounds past the budget: the first pass ends at 5 s, and
+    a second ten-minute wait would end at 1,210, past the resamples' 1,205. The entry already
+    served at its timestamp with other bytes stays LOST: Wayback's own answer about it, which
+    more samples wouldn't change. The one with no answer is UNCHECKED."""
     wayback = _Wayback({TS_D: [_serves(b"other bytes")], TS_E: [_refused(429, "600")]})
     reports = wayback.run(_archived(TS_D), _archived(TS_E, xr_id="xr_src_0002"))
     assert [(r.status, r.detail) for r in reports] == [
         (
             "lost",
-            "Retry-After 600 s exceeds the run's budget before round 4; its answers so far: "
-            "mismatch, mismatch, mismatch. Next: `pin archive --repair xr_src_0001`.",
+            "Retry-After 600 s exceeds the run's budget before round 3; its answers so far: "
+            "mismatch, mismatch. Next: `pin archive --repair xr_src_0001`.",
         ),
         (
             "unchecked",
-            "Retry-After 600 s exceeds the run's budget before round 4; its answers so far: "
-            "unreachable, unreachable, unreachable",
+            "Retry-After 600 s exceeds the run's budget before round 3; its answers so far: "
+            "unreachable, unreachable",
         ),
     ]
     assert _no_wait_passes_the_budget(wayback)
 
 
 def test_a_captures_retry_after_that_would_pass_the_budget_is_not_waited():
-    """Rounds 520 s apart: the third wait would end at 1,560 s, a minute past 25 minutes, so the
-    budget is exactly what refuses it (26 minutes would take it)."""
+    """Rounds 520 s apart, from a first pass that ends at 0: the third wait would end at 1,560 s,
+    past the resamples' 20 minutes, so the budget is what refuses it (26 would take it)."""
     wayback = _Wayback({TS_D: [_refused(429, "520")]})
     [report] = wayback.run(_archived(TS_D))
     assert report.status == "unchecked"
@@ -2716,8 +2780,9 @@ def test_a_captures_retry_after_that_would_pass_the_budget_is_not_waited():
 
 
 def test_a_cdx_5xx_retry_past_the_budget_is_not_waited():
-    """Slow answers bring the listing's read to the budget's last minute; its 503 would be
-    retried after 10 s, which would end past the budget, so it isn't."""
+    """Slow answers bring the listing's read to the resample budget's last minute (the first pass
+    ends at 95 s, the resamples have until 1,295, the listing's 503 comes back at 1,380); its
+    retry after 10 s would end past the budget, so it isn't taken."""
     refusal = [urllib.error.HTTPError(FR_URL, 503, "busy", {}, None)]
 
     class Busy(_Wayback):
@@ -2728,7 +2793,7 @@ def test_a_cdx_5xx_retry_past_the_budget_is_not_waited():
                 raise refusal.pop()
             return super().json_fn(url, headers, data)
 
-    wayback = Busy({TS_D: [_not_found]}, listings={FR_URL: []}, each_request_takes=145.0)
+    wayback = Busy({TS_D: [_not_found]}, listings={FR_URL: []}, each_request_takes=95.0)
     [report] = wayback.run(_archived(TS_D))
     assert report.status == "unchecked"
     assert report.detail == (
@@ -2752,6 +2817,89 @@ def test_the_wait_a_last_round_429_asks_for_is_not_taken_past_the_budget():
     )
     assert not any(kind == "cdx" for kind, _ in wayback.events)
     assert _no_wait_passes_the_budget(wayback)
+
+
+def _a_long_first_pass(n=252):
+    """`n` captures served at once, then the one that isn't: at five seconds apart, 252 of them
+    take 21 minutes, the first pass of 2026-12-28 that left xr_src_0243 with one sample."""
+    served = [_archived(TS_A, xr_id=f"xr_src_{1000 + i}") for i in range(n)]
+    return [*served, _archived(TS_D, xr_id="xr_src_0243")]
+
+
+def test_a_capture_not_served_in_a_21_minute_first_pass_gets_all_three_resamples():
+    """The first pass ends at 1,260 s. One budget of 25 minutes would refuse round 2's wait, as
+    it did on 2026-12-28; the resamples' own 20 minutes take all three rounds and the listing, and
+    the capture reaches a verdict."""
+    wayback = _Wayback({TS_A: [_serves()], TS_D: [_not_found]}, listings={FR_URL: []})
+    reports = wayback.run(*_a_long_first_pass())
+    target = reports[-1]
+    assert target.xr_id == "xr_src_0243"
+    assert target.status == "missing"
+    assert [s.status for s in target.samples] == ["not_served"] * 4
+    assert all(r.status == "ok" for r in reports[:-1])
+    round_waits = [(start, s) for start, s in wayback.waits if s >= 300.0]
+    assert [s for _, s in round_waits] == [300.0, 300.0, 300.0]
+    assert round_waits[0][0] == 1260.0  # where the first pass ended
+    assert wayback.events[-1][0] == "cdx"
+    assert _no_wait_passes_the_budget(wayback)
+
+
+def test_fifteen_minutes_would_leave_room_for_two_resamples_only():
+    """Why the resample budget is 20 minutes: no wait is taken that would end past it. With each
+    read taking a second and 15 minutes, the third 300 s wait would end 902 s after the first
+    pass, so it is refused; with 20, all three are taken and the listing too."""
+    wayback = _Wayback({TS_D: [_not_found]}, listings={FR_URL: []}, each_request_takes=1.0)
+    [report] = pinmod.check_archives(
+        [_archived(TS_D)],
+        capture_fn=wayback.capture_fn,
+        json_fn=wayback.json_fn,
+        sleep_fn=wayback.sleep,
+        now=WEEKLY_NOW,
+        clock=lambda: wayback.now,
+        resample_budget=15 * 60.0,
+    )
+    assert report.status == "unchecked"
+    assert report.detail == (
+        "budget spent before round 4; its answers so far: not_served, not_served, not_served"
+    )
+    at_twenty = _Wayback({TS_D: [_not_found]}, listings={FR_URL: []}, each_request_takes=1.0)
+    [report] = at_twenty.run(_archived(TS_D))
+    assert report.status == "missing"
+    assert [s.status for s in report.samples] == ["not_served"] * 4
+
+
+def test_a_first_pass_that_runs_out_its_budget_ends_and_its_rest_go_first_in_round_2():
+    """Four captures five seconds apart, against a first pass of 12 s: the fourth isn't asked in
+    it. The run goes on: round 2 asks the fourth first, in the resample budget, and it is OK."""
+    wayback = _Wayback({TS_A: [_serves()], TS_D: [_serves()]})
+    sources = [_archived(TS_A, xr_id=f"xr_src_000{i}") for i in range(1, 4)]
+    sources.append(_archived(TS_D, xr_id="xr_src_0004"))
+    reports = pinmod.check_archives(
+        sources,
+        capture_fn=wayback.capture_fn,
+        json_fn=wayback.json_fn,
+        sleep_fn=wayback.sleep,
+        now=WEEKLY_NOW,
+        clock=lambda: wayback.now,
+        budget=12.0,
+    )
+    assert [r.status for r in reports] == ["ok", "ok", "ok", "ok"]
+    assert [len(r.samples) for r in reports] == [1, 1, 1, 1]
+    asked = [_asked_ts(url) for kind, url in wayback.events if kind == "capture"]
+    assert asked == [TS_A, TS_A, TS_A, TS_D]
+    assert ("sleep", 300.0) in wayback.events  # the fourth waited for round 2
+
+
+def test_a_429_ends_the_first_pass_run_as_before_whatever_its_budget():
+    """--stop-on-429 is no budget: the first pass's own ending doesn't swallow it."""
+    ended = []
+    wayback = _Wayback({TS_D: [_refused(429, "60")], TS_E: [_serves()]})
+    reports = wayback.run(
+        _archived(TS_D), _archived(TS_E, xr_id="xr_src_0002"), on_429=ended.append
+    )
+    assert ended == ["429 at xr_src_0001"]
+    assert [r.status for r in reports] == ["unchecked", "unchecked"]
+    assert wayback.asked(TS_E) == 0
 
 
 def test_every_wait_between_two_requests_is_at_least_five_seconds():

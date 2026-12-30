@@ -19,11 +19,12 @@ import html
 import json
 import os
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import fetchers
+from .acknowledged import FILE_NAME, Acknowledgement, load, unused_against
 from .models import Node, Source
 from .pin import ArchiveReport, DriftReport, to_ledger_markdown
 from .registry import DATA_DIR, Crosswalk, superseded_ids, title_adds_anything
@@ -62,6 +63,13 @@ BAND_LEFT_OUT = "{k} capture pins have no verdict from it and are left out of th
 # Nothing counted at all: every report FIXED, and no archive verdict that counts. Its own wording,
 # so that the band never says "= 1:1" over zero documents.
 BAND_NONE_FETCHED = "No pinned document was fetched in this run"
+# A known finding (data/acknowledged.json) keeps its pill and is counted apart: the band's 1:1 is
+# said of the other documents, and this goes after it.
+BAND_KNOWN_ONE = ", apart from 1 known finding"
+BAND_KNOWN = ", apart from {k} known findings"
+KNOWN_LINE = "known since {since}, until {until}: {note}"
+# An acknowledged entry no report of this build matched, under the band.
+ACK_UNUSED = "ACK UNUSED {xr_id} ({status} {value_seen})"
 BAND_UNCHECKED = "Not checked in this build"
 BAND_CHECKED_AT = "Checked {when} UTC, from a GitHub runner."
 BAND_BUILT_LOCALLY = "Built locally, not checked."
@@ -75,6 +83,7 @@ ARCHIVE_NONE = "none yet"
 ARCHIVE_UNRECOVERABLE = "none, drift unrecoverable"
 SHA_LINE = "unchanged if the bytes still hash the same"
 SHA_LINE_PDF = "unchanged if the PDF still hashes the same"
+TEXT_LINE = "unchanged if the visible text and links still hash the same"
 AMEND_LINE = "unchanged unless a law amends it (last: {drift_value})"
 SUPERSEDED_BY = "superseded by {xr_id}"
 COUNTS = "{n} documents pinned, {m} actors resolved"
@@ -220,7 +229,15 @@ def _check_cell(
     if report is None:
         return "" if superseded else '<span class="none">—</span>'
     label, tone = _PILLS[report.status] if verdict is None else _CAPTURE_PILLS[verdict.status]
-    return f'<span class="pill pill-{tone}">{_e(label)}</span>'
+    pill = f'<span class="pill pill-{tone}">{_e(label)}</span>'
+    # A known finding keeps its pill, and says since and until when it is known, and why.
+    known = report.acknowledged if verdict is None else verdict.acknowledged
+    if known is None:
+        return pill
+    line = KNOWN_LINE.format(
+        since=known.since.isoformat(), until=known.until.isoformat(), note=known.note
+    )
+    return f'{pill}<br><span class="sub">{_e(line)}</span>'
 
 
 def _document_cell(source: Source, superseded_by: str | None) -> str:
@@ -264,6 +281,8 @@ def _version_cell(source: Source) -> str:
         head = "—"
     if source.artifact.drift_key == "last_amended":
         sub = AMEND_LINE.format(drift_value=source.artifact.drift_value)
+    elif source.artifact.drift_key == "text_and_links":
+        sub = TEXT_LINE
     else:
         sub = SHA_LINE_PDF if _is_pdf(source) else SHA_LINE
     return f'<span class="mono">{_e(head)}</span><br><span class="sub">{_e(sub)}</span>'
@@ -329,11 +348,16 @@ def _band(
         fetched = [r for r in reports if r.status != "fixed"]
         fixed = len(reports) - len(fetched)
         settled = [v for v in (verdicts or {}).values() if v.status in _COUNTED]
+        left_out = fixed - len(settled)
+        # A known finding is counted apart: neither 1:1 nor against it.
+        known = sum(1 for r in fetched if r.acknowledged is not None)
+        known += sum(1 for v in settled if v.acknowledged is not None)
+        fetched = [r for r in fetched if r.acknowledged is None]
+        settled = [v for v in settled if v.acknowledged is None]
         counted = len(fetched) + len(settled)
         ok_count = sum(1 for r in fetched if r.status == "ok")
         ok_count += sum(1 for v in settled if v.status == "ok")
-        left_out = fixed - len(settled)
-        all_ok, some_ok, of = BAND_ALL_OK, BAND_SOME_OK, n
+        all_ok, some_ok, of = BAND_ALL_OK, BAND_SOME_OK, n - known
         if verdicts is None:
             if fixed:
                 all_ok, some_ok, of = BAND_ALL_FETCHED_OK, BAND_SOME_FETCHED_OK, counted
@@ -355,6 +379,8 @@ def _band(
             state, tone = all_ok, "ok"
         else:
             state, tone = some_ok.format(ok_count=ok_count, n=of), "drift"
+        if known and counted:
+            state += BAND_KNOWN_ONE if known == 1 else BAND_KNOWN.format(k=known)
         checked = BAND_CHECKED_AT.format(when=f"{generated_at:%a %d %b %Y, %H:%M}")
     nxt = BAND_NEXT_CHECK.format(when=f"{next_check_after(generated_at):%d %b}")
     told = "".join(f"<p>{_e(note)}</p>" for note in notes)
@@ -364,6 +390,28 @@ def _band(
         f'<div class="band-right"><p>{_e(checked)}</p>{told}<p>{_e(nxt)}</p></div>'
         "</section>"
     )
+
+
+def _unused(
+    entries: Sequence[Acknowledgement],
+    reports: list[DriftReport] | None,
+    archive_reports: list[ArchiveReport] | None,
+) -> str:
+    """The ACK UNUSED lines under the band: entries for a check this build holds reports of, on a
+    pin those reports cover, that none of them matched. Nothing at all when there are none."""
+    unused = []
+    if reports is not None:
+        unused += unused_against(entries, "drift", reports)
+    if archive_reports is not None:
+        unused += unused_against(entries, "archives", archive_reports)
+    if not unused:
+        return ""
+    lines = "".join(
+        f'<p class="mono">'
+        f"{_e(ACK_UNUSED.format(xr_id=e.xr_id, status=e.status, value_seen=e.value_seen))}</p>"
+        for e in unused
+    )
+    return f'<section class="ack-unused">{lines}</section>\n'
 
 
 def _table(
@@ -431,10 +479,13 @@ def render_html(
     generated_at: datetime,
     archive_reports: list[ArchiveReport] | None = None,
     archive_checked_at: datetime | None = None,
+    acknowledged: Sequence[Acknowledgement] = (),
 ) -> str:
     """The whole page as one string. Pure: it reads `xw`, `reports` and `archive_reports` and
     touches nothing else. `archive_reports`, the archive run's, decides capture pins' rows only;
-    None means this build has no archive verdicts, and they show FIXED."""
+    None means this build has no archive verdicts, and they show FIXED. `acknowledged`, the
+    entries of data/acknowledged.json, names under the band any entry no report matched; which
+    reports are known findings, the reports themselves say."""
     generated_at = generated_at.astimezone(UTC)
     if archive_checked_at is not None:
         archive_checked_at = archive_checked_at.astimezone(UTC)
@@ -468,6 +519,7 @@ def render_html(
         f'<p class="mono">{_e(commit_label)}</p></div>'
         "</header>\n"
         f"{_band(reports, len(sources), generated_at, verdicts, archive_checked_at)}\n"
+        f"{_unused(acknowledged, reports, archive_reports)}"
         f"{_table(sources, by_id, successors, verdicts or {})}\n"
         f'<p class="copy-note" id="copy-note">{_e(COPY_NOTE)}</p>\n'
         f'<div class="cards">{_actors_card(nodes)}{_fetchers_card()}</div>\n'
@@ -514,6 +566,8 @@ border:1px solid var(--hairline);border-radius:6px}
 .dot-grey{background:var(--muted)}
 .band-right{text-align:right}
 .band-right p{margin:0;color:var(--muted);font-size:13px}
+.ack-unused{margin:-16px 0 24px;padding:0 18px;color:var(--muted);font-size:12px}
+.ack-unused p{margin:2px 0}
 table.pins{width:100%;border-collapse:collapse;background:var(--surface);
 border:1px solid var(--hairline);border-radius:6px}
 .pins th{text-align:left;padding:12px 14px;border-bottom:1px solid var(--rule);
@@ -693,13 +747,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     commit = args.commit or os.environ.get("GITHUB_SHA", "")[:7] or "local"
+    xw = Crosswalk(args.data_dir)
+    try:
+        entries = load(Path(args.data_dir) / FILE_NAME, xw.sources)
+    except ValueError as exc:
+        # validate refuses such a file in CI. The page still builds: which findings are known,
+        # the check's JSON says, and only the ACK UNUSED lines are lost.
+        print(f"{exc}; no ACK UNUSED lines on the page", file=sys.stderr)
+        entries = []
     page = render_html(
-        Crosswalk(args.data_dir),
+        xw,
         _load_reports(args.drift_json),
         commit=commit,
         generated_at=datetime.now(UTC),
         archive_reports=_load_archive_reports(args.archive_json),
         archive_checked_at=args.archive_checked_at,
+        acknowledged=entries,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(page, encoding="utf-8")

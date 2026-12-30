@@ -89,11 +89,16 @@ serves both documents without one, so `check` needs no key.
 
     python -m registers_crosswalk.pin search <fetcher> <query>   # identifiers, then the add to paste
     python -m registers_crosswalk.pin check        # 0 clean, 1 drift, 2 missing or malformed key, 3 fetch failed
-    python -m registers_crosswalk.pin check --archives   # 0 clean, 5 lost, 6 missing, 7 unchecked (Wayback)
+    python -m registers_crosswalk.pin check --archives   # 0 clean or unchecked (warning), 5 lost, 6 missing, 7 Wayback unreachable
     python -m registers_crosswalk.pin ledger       # entries for the New Gray ledgers (--format manifest|record)
     python -m registers_crosswalk.pin archive --repair xr_src_NNNN   # re-verify an attached capture
     python -m registers_crosswalk.pin blobs --out DIR   # verified copies + MANIFEST.sha256, outside the repo
     python -m registers_crosswalk.pin note xr_src_NNNN "<label>"   # offline; rewrites only notes
+    python -m registers_crosswalk.pin rekey xr_src_NNNN --blob-dir DIR   # offline; HTML pin to text_and_links
+
+Both `check` commands leave out of their exit code a finding acknowledged in
+`data/acknowledged.json`: it still prints, as `KNOWN`, until its entry expires (docs/operations.md,
+*Known findings*).
 
 A transport failure (exit 3) is deliberately not reported as drift (exit 1) — a dead endpoint and
 a changed document demand opposite responses. `add` and `search` exit 2 when a key is not set,

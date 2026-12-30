@@ -5,7 +5,8 @@ name: archives
 # cite these archive URLs, and for the three U.S. Code prelims the capture is the only
 # preservation copy there is (`pin blobs` leaves prelims out by design). This job is what re-tests
 # them. What the verdicts and exit codes mean, and what to do about each, is in docs/operations.md
-# from "The weekly archive check" on: 0 clean, 5 ARCHIVE-LOST, 6 ARCHIVE-MISSING, 7 UNCHECKED.
+# from "The weekly archive check" on: 0 clean, or UNCHECKED alone with a warning annotation;
+# 5 ARCHIVE-LOST, 6 ARCHIVE-MISSING, 7 WAYBACK UNREACHABLE.
 #
 # Weekly and on dispatch, never on `push`. A capture attached or repaired on `main` passed #36's
 # rule on its way in; what changes afterwards is Wayback, on its own schedule. Mondays 12:40 UTC,
@@ -26,9 +27,13 @@ name: archives
 # fetches a capture pin, so its row's verdict is this run's. status-page.yml runs when this one
 # completes and downloads the newest. The check step is `continue-on-error` only so that the
 # artifact is kept whatever it found, a red run's above all; its code is carried to the last step,
-# which exits with it. So this run is still red whenever a capture is lost, missing or unchecked,
-# for the reason sources-drift gives: a green run that checked nothing would be telling you
-# nothing.
+# which exits with it. So this run is red whenever a capture is lost or missing, and whenever
+# Wayback answered about no capture at all, for the reason sources-drift gives: a green run that
+# checked nothing would be telling you nothing. A run whose only findings are UNCHECKED, with
+# Wayback answering about at least one capture, is green and says which in one `::warning::`
+# annotation; a capture that answered not_served gets its resamples in their own 20 minutes, so
+# one that stays missing comes out ARCHIVE-MISSING. A finding acknowledged in data/acknowledged.json
+# still prints, as KNOWN, and counts for nothing.
 on:
   schedule:
     - cron: "40 12 * * 1"
@@ -40,12 +45,15 @@ jobs:
     # minutes. Entries that aren't OK are sampled up to three more times, five minutes apart,
     # which adds fifteen; slow CDX reads (14 and 24 seconds on 2026-09-26, each after a 503) add a
     # few more. But the spec alone could outrun any fixed number: three rounds stretched to ten
-    # minutes by Retry-After fill 30. So the check keeps its own budget, 25 minutes from its start:
-    # it takes no wait that would end past it, and ends on its own verdicts, with what it couldn't
-    # finish UNCHECKED and the reason printed. This 30 is the backstop behind that, for a request
-    # that hangs; each line prints as soon as its verdict is final, so even a run cut off here has
-    # already said what it reached.
-    timeout-minutes: 30
+    # minutes by Retry-After fill 30. So the check keeps its own budgets: 25 minutes for the first
+    # pass, from its start, and 20 for the resample rounds and the CDX reads, from the first pass's
+    # end. It takes no wait that would end past the one in force, and ends on its own verdicts,
+    # with what it couldn't finish UNCHECKED and the reason printed. The first pass grows with
+    # every batch of pins (149 captures took 21 minutes on 2026-12-28), so 25 + 20 and the reads
+    # need more than the 30 this used to be. This 60 is the backstop behind the budgets, for a
+    # request that hangs; each line prints as soon as its verdict is final, so even a run cut off
+    # here has already said what it reached.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

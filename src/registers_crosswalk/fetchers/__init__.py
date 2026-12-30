@@ -5,6 +5,8 @@ A fetcher module exposes:
     NAME            the Fetcher literal it implements
     HELP            one-line CLI help
     DRIFT_KEY       what re-fetching compares ("sha256" or "last_amended")
+    DRIFT_VALUES    optional; {drift key: reader} for other keys a record of this fetcher may
+                    carry (manual: "text_and_links", set by `pin rekey`)
     VERIFIED        whether this fetcher has been run live against the real endpoint
     VERIFIED_AT     the date of that run, or None
     ENV_KEY         optional; the environment variable holding this fetcher's API key
@@ -19,7 +21,8 @@ A fetcher module exposes:
     not_the_document(body) -> str | None   optional; why a 200 is not this fetcher's page at all,
                     read by `check` before the parse; uscode only
     fallback_url(url) -> str | None   optional; a second address `check` reads when the first
-                    answers HTTP 5xx or serves something that is not the document; uscode only
+                    answers HTTP 5xx, 404 or 410, or serves something that is not the document;
+                    uscode only
     stated_currency(body) -> str | None   optional; the page's own currency claim, which `check`
                     quotes when it read the fallback; uscode only
     content_request(url, *, env) -> (url, headers)   optional; re-attaches an API key at fetch time
@@ -154,8 +157,16 @@ def credential(name: str, env: Mapping[str, str]) -> str | None:
     return ((env.get(var) or "").strip() or None) if var else None
 
 
-def drift_value(name: str, body: bytes) -> str:
-    return get(name).drift_value(body)
+def drift_value(name: str, body: bytes, key: DriftKey | None = None) -> str:
+    """What `body` gives for a record's drift key: the fetcher's own key, unless the record
+    carries another one the fetcher reads (`DRIFT_VALUES`; manual's `text_and_links`)."""
+    module = get(name)
+    if key is None or key == module.DRIFT_KEY:
+        return module.drift_value(body)
+    read = getattr(module, "DRIFT_VALUES", {}).get(key)
+    if read is None:
+        raise ValueError(f"{name} pins cannot be read for drift key {key}")
+    return read(body)
 
 
 def not_the_document(name: str, body: bytes) -> str | None:
@@ -169,8 +180,9 @@ def not_the_document(name: str, body: bytes) -> str | None:
 
 
 def fallback_url(name: str, url: str) -> str | None:
-    """Where `check` reads a pin whose own address answered HTTP 5xx or served something that is
-    not the document, or None: the fetcher has no second address, or none for this URL."""
+    """Where `check` reads a pin whose own address answered HTTP 5xx, 404 or 410, or served
+    something that is not the document, or None: the fetcher has no second address, or none for
+    this URL."""
     fn = getattr(get(name), "fallback_url", None)
     return None if fn is None else fn(url)
 

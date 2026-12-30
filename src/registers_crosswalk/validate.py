@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import sys
 
-from .registry import Crosswalk, unarchived_sources, unverified_sources
+from . import acknowledged
+from .registry import DATA_DIR, Crosswalk, unarchived_sources, unverified_sources
 
 
 def main() -> int:
@@ -27,6 +28,19 @@ def main() -> int:
         print(
             f"  {source.xr_id}  {source.grade.code()}  {source.citation}  "
             f"{pit}  {source.artifact.sha256[:12]}{flag}"
+        )
+    # Known findings: every entry names a pin, a check and a status that check reports, and runs
+    # no longer than acknowledged.MAX_DAYS. A file that fails is a red CI run, not a silenced one.
+    try:
+        entries = acknowledged.load(DATA_DIR / acknowledged.FILE_NAME, xw.sources)
+    except ValueError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    print(f"ok: {len(entries)} acknowledged finding(s)")
+    for e in entries:
+        print(
+            f"  {e.xr_id}  {e.check}  {e.status}  {e.value_seen}  "
+            f"{e.acknowledged.isoformat()} to {e.expires.isoformat()}  {e.note}"
         )
     return 0
 

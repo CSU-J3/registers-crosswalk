@@ -862,6 +862,35 @@ until every source was actually reachable. `check --archives` asks a different q
 Wayback rather than the publishers, and has codes of its own, 5 to 7, under **The weekly
 archive check**, below.
 
+**Known findings: data/acknowledged.json.** A finding someone has seen and accepted for a while is
+an entry in `data/acknowledged.json`, a JSON list: `xr_id`, `check` (`drift` or `archives`),
+`status` as that check names it (`fetch_failed`, `drift`, `amended`, `error`, `key_missing`;
+`lost`, `missing`, `unchecked`), `value_seen`, `acknowledged` and `expires` (ISO dates) and a
+`note`. `value_seen` is what the check got: the value read for `DRIFT`, the latest amendment's date
+for `AMENDED`, `HTTP <code>`, `timed out` (a failed connect on Windows, `WinError 10060`, counts),
+`not the document` or the exception's class name for `FETCH_FAILED`, the exception's class name
+for `ERROR`, and the reason class for an archive verdict (`mismatch`, `not_served`, `budget`,
+`429`, `unreachable`, `listing`, `unreadable`). A report matches an entry on the pin, the check,
+the status and `value_seen`, with the run's UTC date on or before `expires`. A matched finding
+prints `KNOWN` after its status, with a line `known since <acknowledged>, until <expires>: <note>`,
+keeps that line in `--json` as `acknowledged`, and leaves the exit code out. A new finding, a
+changed value and an expired entry count exactly as before. An entry the run's pins didn't match
+prints `ACK UNUSED xr_src_NNNN (<status> <value_seen>)` and leaves the exit code alone. The status
+page shows the same: the pill, the known line under it, the band's count with the known findings
+counted apart, and the ACK UNUSED lines under the band. `validate` refuses an unknown pin, check
+or status, an `expires` before `acknowledged` or more than 90 days after it, and two entries for
+one pin, check and status. `pin check --acknowledged PATH` reads another file; by default it reads
+`acknowledged.json` in `--data-dir`, and no file means no entries. Each entry lands as its own
+commit on Corey's word, so every silenced finding has a diff behind it.
+
+**Which workflow goes red, and for what.**
+
+| Workflow | Red when | Not red for |
+|---|---|---|
+| `sources-drift` | `pin check` exits non-zero: an unacknowledged `DRIFT`, `AMENDED`, `ERROR` (1), `KEY_MISSING` (2) or `FETCH_FAILED` (3) | a known finding, which still prints as `KNOWN` |
+| `status-page` | its install, build, configure, upload or deploy step fails | any verdict; the page shows them all |
+| `archives` | an unacknowledged `ARCHIVE-LOST` (5) or `ARCHIVE-MISSING` (6), or `WAYBACK UNREACHABLE` (7) | `UNCHECKED` while Wayback answered, which is a `::warning::` annotation; a known finding |
+
 Each line is one of six statuses, and they mean genuinely different things:
 
 - **`OK`** — the document still matches what was pinned. Nothing to do.
@@ -891,8 +920,9 @@ Each line is one of six statuses, and they mean genuinely different things:
   every pinned section address with House's "Under Maintenance" page as a 200, which every run
   reported as `ERROR` until the marks were read. On 2026-10-19 all 61 pinned PDFs started `%PDF-`
   and all 28 pinned `.fec` filings started `HDR`, so no pin's own bytes fail the marks. A uscode
-  pin whose address serves such a page, or answers HTTP 5xx, is read at its section's temporary
-  address instead, and is `FETCH_FAILED` only when that fails too (see `uscode`, below).
+  pin whose address serves such a page, or answers HTTP 5xx, 404 or 410, is read at its
+  section's undated address instead, and is `FETCH_FAILED` only when that fails too (see `uscode`,
+  below).
 - **`ERROR`** — the fetch served the document, by its marks, but the parse blew up: a section page
   that no longer carries its source credit, an API that changed shape. Exit 1, because the document
   really did change under us — just not in a way the drift key could measure.
@@ -903,6 +933,26 @@ page with no version axis, but before pinning HTML check whether the same docume
 or in eCFR / GovInfo / the Federal Register, and pin it there instead. `uscode` is the one HTML
 fetcher that was meant to dodge this: its drift key is the "laws in effect on" date the page
 states, so markup churn is ignored.
+
+**A manual HTML pin whose markup churns can be re-keyed to its text and links.** `pin rekey
+xr_src_NNNN --blob-dir DIR` reads the pin's own file from `DIR`, outside this repo, under its
+manifest name or its sha256 name, refuses it unless it hashes to the record's `artifact.sha256`,
+and writes two fields: `drift_key: "text_and_links"` and, in `drift_value`, the sha256 of the
+page's visible text and its links' targets (`manual.text_and_links`). Visible text drops the
+contents of script, style, noscript, template and svg, and comments; decodes character
+references; breaks a line at every block-level boundary; collapses whitespace inside a line; and
+drops empty lines. Links are the href of every `<a>`, in document order, with a query that only
+carries an asset version (every parameter `v`, `ver` or `version`, each a plain token) left out.
+The page is read in the charset its first 4 KB declares, else UTF-8. The hash is over one JSON
+object, `{"text": [...], "links": [...]}`, with no spaces. Nothing is fetched, and `sha256`,
+`byte_length` and `fetched_at` stay: the pin keeps its manifest line byte for byte, `pin blobs`
+still checks its bytes by their hash, and only a U.S. Code prelim is record-only. The load path
+refuses `text_and_links` on a fetcher other than `manual` and on a type other than `text/html`.
+On 2026-12-29 the eight HTML pins that drifted every week were re-keyed from their files in
+`E:\new-gray-pins`: `xr_src_0157`, `0158`, `0162`, `0165`, `0166`, `0213`, `0223` and `0230`.
+Their pages, read that day, gave the pinned text and links, except `0165` and `0166`, whose
+footer line had changed from "Cord Byrd, Secretary of State" to "Jennifer Kennedy, Interim
+Secretary of State". Those two read `DRIFT` on that line alone, and are known findings.
 
 **That date is site-wide, not per-title — observed 2026-09-18.** 52 U.S.C. § 30116 and
 1 U.S.C. § 1 both read "laws in effect on September 17, 2026", though the latest OLRC release
@@ -970,9 +1020,8 @@ is a finding (`FETCH_FAILED`, above).
 statements disagreed.** The browse page said the code was "current through Public Law 119-121
 (October 9, 2026)"; all four temporary section pages said "laws in effect through Public Law
 119-120 (October 7, 2026)". The detail quotes the section page because that is the page the value
-was read from. No page read names the `119-118` segment, so it is kept in `uscode.TEMPORARY` as
-observed; once the site moves on, a 404 there is `FETCH_FAILED` too, and the stated currency in an
-`OK` line shows how current its copy is.
+was read from. No page read named the `119-118` segment, so it was kept in `uscode.TEMPORARY` as
+observed, and the stated currency in an `OK` line showed how current its copy was.
 
 **The fallback was verified live on 2026-10-19 and 2026-10-20 (UTC).** Adding it reset `VERIFIED`.
 A live `check` at 23:49 UTC on 2026-10-19 read § 30111 through it, after its pinned address served
@@ -980,8 +1029,23 @@ A live `check` at 23:49 UTC on 2026-10-19 read § 30111 through it, after its pi
 fallback only for a 200. Reading it on a 5xx as well was a further edit, and a live `check` at
 01:01 UTC on 2026-10-20 read §§ 30116, 30118 and 30106 through it after their pinned addresses
 answered 500. Each of the four read its pin's value, and the three temporary pages were
-byte-identical to their 2026-10-19 reads. `VERIFIED_AT` is 2026-10-20. `spec()` and the mint path
+byte-identical to their 2026-10-19 reads. `VERIFIED_AT` was 2026-10-20. `spec()` and the mint path
 were not changed, and could not be re-run while the pinned addresses were down.
+
+**From 2026-10-26 every pinned address answered HTTP 404, and the fallback moved to the undated
+address.** That version read the fallback only after a 5xx or a page without a section heading, so
+the 404 was the answer: all four pins were `FETCH_FAILED` every week from 2026-10-26, and the
+temporary address went unread. By 2026-12-28 the site was current through Pub. L. 119-162, and the
+undated form of the path, `/us/usc/t{title}/s{section}/`, read that day for § 30116, served the
+section with its latest credit date 2014-12-16, the pin's own value. So the fallback is now
+`uscode.FALLBACK`, the undated address, which no release point dates. `check` reads it after a 404
+or a 410 at the pinned address as well as after a 5xx or a page without a section heading: a 404
+and a 410 both say the address is gone, the case the second address exists for. The detail keeps
+the pinned address's answer, `the pinned address: HTTPError: HTTP Error 404: Not Found`, so the
+dead address stays visible on the status page. A 403, a timeout, DNS and a refused connection are
+still the answer as they came, with no second read. The canonical URLs, drift keys and values of
+`0005`, `0024`, `0056` and `0064` are unchanged. The edit reset `VERIFIED` to False and
+`VERIFIED_AT` to None; a live `check` of the four pins through the new address sets them again.
 
 **The signed annual edition is pinned beside it, as `xr_src_0014`.** `xr_src_0005` is the prelim
 text: its URL serves only the current version, which is why its drift key had to be redesigned
@@ -1098,13 +1162,20 @@ the next round starts with the entries that one didn't reach, so captures that k
 front of the list can't keep the rest from being asked. After the last round, the
 verdicts the samples decide come first; then the CDX listing is read for each entry whose every
 answer was "not served", if there were at least two (one is too few to call a capture missing,
-whatever the listing says). The check has a budget of its own, 25 minutes from its start: no wait
-is taken that would end past it, whether it spaces the rounds or honours a Retry-After on a
-capture or a CDX read, and what is still pending then is `UNCHECKED`, with the reason ("the CDX
-listing's Retry-After 3600 s exceeds the run's budget", "budget spent before round 3") and its
-answers so far; an entry with a mismatch among them is `LOST`, since that is Wayback's own answer
-about the capture. The run ends on its own verdicts; the job's `timeout-minutes: 30` is only the
-backstop. Each line prints as soon as its verdict is final. It never writes,
+whatever the listing says). The check keeps two budgets of its own. The first pass has 25 minutes
+from the start, and ends where they run out, the entries it didn't reach going first in round 2.
+The resample rounds and the CDX reads have 20 minutes from the first pass's end. No wait is taken
+that would end past the budget in force, whether it spaces the rounds or honours a Retry-After on
+a capture or a CDX read, and what is still pending when the resample budget runs out is
+`UNCHECKED`, with the reason ("the CDX listing's Retry-After 3600 s exceeds the run's budget",
+"budget spent before round 3") and its answers so far; an entry with a mismatch among them is
+`LOST`, since that is Wayback's own answer about the capture. Until 2026-12-29 one budget of 25
+minutes covered both, and on 2026-12-28 the first pass over 149 captures took 21 of them: round
+2's five-minute wait would have ended past the budget, so `xr_src_0241` and `xr_src_0243`, each
+not served once, never got a second sample. Three 300-second waits and the reads need more than
+15 minutes, since the third wait would end past them, so the resample budget is 20. The run ends
+on its own verdicts; the job's `timeout-minutes: 60` is only the backstop. Each line prints as soon
+as its verdict is final. It never writes,
 never asks Save Page Now for anything, and needs no key. `--only xr_src_NNNN` narrows it to one
 record; `--json` prints one report per entry, each sample's answer included, and nothing else on
 stdout, while the lines and the count go to stderr as they come. That is how `archives.yml` runs
@@ -1133,7 +1204,13 @@ handoff of its own.
   today.
 
 **What its codes mean.**
-- **0 — clean.** Every capture is `OK` (or not checkable). Nothing to do.
+- **0 — clean, or `UNCHECKED` and nothing worse.** Every capture is `OK` (or not checkable), or
+  the only findings are `UNCHECKED` while Wayback answered about at least one capture. Such a run
+  prints one more line after the counts, `::warning title=Archive check::<n> capture(s)
+  UNCHECKED: xr_src_NNNN (<reason>), ...`, which GitHub shows as an annotation on the run and a
+  local log keeps as a line. An `UNCHECKED` says nothing against a capture, so it no longer turns
+  the badge red; the warning is where it is read. Since its resamples have their own budget, a
+  capture that keeps answering not_served comes out `ARCHIVE-MISSING` (6) instead.
 - **5 — `ARCHIVE-LOST`.** Run `pin archive --repair <xr_id>`. If it finds no capture that
   verifies, nothing changes, and Corey decides.
 - **6 — `ARCHIVE-MISSING`.** Not a loss yet: Wayback has served captures it wasn't serving when they
@@ -1156,14 +1233,15 @@ handoff of its own.
   (`pin note <xr_id> "<note>"`). The note is the record's label: the status page shows it as the
   row's description, and `pin note` replaces the whole field, so it stays one short sentence naming
   the capture and its banner.
-- **7 — `UNCHECKED`.** Usually Wayback slow, down, or refusing the machine that asked; the detail
-  says which. An `UNCHECKED` from the runner means nothing until the check has been re-run from a
+- **7 — `WAYBACK UNREACHABLE`.** The run asked Wayback about at least one capture and got no
+  answer about any, so every checkable capture is `UNCHECKED`. Usually Wayback slow, down, or
+  refusing the machine that asked; each detail says which. An `UNCHECKED` from the runner, in a
+  run like this or in a green one's warning, means nothing until the check has been re-run from a
   machine Wayback answers (`python -m registers_crosswalk.pin check --archives`, paced as
   always): on 2026-09-26 the runner's three were two `ARCHIVE-MISSING` and one `OK` from this
   machine (below). An entry that stays `UNCHECKED` from such a machine on the same status week
-  after week gets a look by hand. A run that asked Wayback about at least one capture and got no
-  answer about any ends with `WAYBACK UNREACHABLE`; one that `--stop-on-429` ended prints
-  `ENDED: 429 at xr_src_NNNN` after everything else.
+  after week gets a look by hand. Such a run ends with `WAYBACK UNREACHABLE`; one that
+  `--stop-on-429` ended prints `ENDED: 429 at xr_src_NNNN` after everything else.
 
 The precedence is **5 > 6 > 7 > 0**, the strongest finding first. It inverts the drift check's on
 purpose: a `LOST` rests on answers Wayback gave about that capture, so an outage elsewhere in the
@@ -1315,11 +1393,13 @@ build/status/index.html` (add `--drift-json` if you have a check's JSON to hand,
   they show FIXED, and the log says why.
 - **It runs after each archives run as well,** beside its 12:20 cron, so the capture pins'
   verdicts reach the page the day they are taken. That run re-fetches the pinned documents too.
-- **The workflow exits with the check's code.** The check step is `continue-on-error` and its exit
-  code is carried to the last step, which re-raises it. The page is therefore built and deployed
-  whatever the check found: a red check is a red run *and* a red page at once, and the page can
-  never show green under a failing check. That is the whole reason the check and the build sit in
-  one job rather than two.
+- **The workflow goes red only for its own work.** The check step is `continue-on-error`, so the
+  page is built and deployed whatever the check found, and shows every verdict, known findings
+  with the line saying since and until when. The job fails only on a failed install, build,
+  configure, upload or deploy step. Until 2026-12-29 its last step re-raised the check's code, so
+  every drifted pin turned this badge and `sources-drift`'s red for one finding; `sources-drift`
+  carries that alarm alone now (*Which workflow goes red, and for what*, above). The page still
+  can't show green under a failing check: it reads the same JSON the check printed.
 - **A drifted pin with no archive is the row to read first.** The archive column says
   `none, drift unrecoverable` there, because the digest has become the only surviving evidence
   that the old text existed and it cannot say what it said. Everything above about `uscode` and

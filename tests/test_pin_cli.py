@@ -1044,7 +1044,7 @@ def test_check_archives_gives_wayback_ten_seconds_to_connect_apart_from_answerin
     [
         (["other"], [404], 5),  # LOST beside MISSING
         ([404], [403], 6),  # MISSING beside UNCHECKED
-        (["ok"], [403], 7),
+        (["ok"], [403], 0),  # UNCHECKED alone, with Wayback answering: green, with a warning
         (["ok"], [404], 6),
         (["ok"], ["other"], 5),
     ],
@@ -1089,12 +1089,60 @@ def test_check_archives_with_only_copies_it_cannot_check_is_clean_and_asks_nothi
 
 
 def test_check_archives_one_answer_is_not_wayback_unreachable(tmp_path, monkeypatch, capsys):
+    """One answer about one capture: the UNCHECKED pair is a run that couldn't settle them, not a
+    run that checked nothing, so it is green and says so in its warning."""
     _add_archived_at(tmp_path, AT_1, 1)
     _add_archived_at(tmp_path, AT_2, 2)
     _weekly(monkeypatch, {AT_1: [404, "timeout"], AT_2: ["timeout"]})
     capsys.readouterr()
-    assert _check_archives(tmp_path) == 7
-    assert "WAYBACK UNREACHABLE" not in capsys.readouterr().out
+    assert _check_archives(tmp_path) == 0
+    out = capsys.readouterr().out
+    assert "WAYBACK UNREACHABLE" not in out
+    assert out.splitlines()[-1].startswith(
+        "::warning title=Archive check::2 capture(s) UNCHECKED: xr_src_0001 (one answer in 4 "
+    )
+
+
+def test_an_unchecked_only_run_warns_once_naming_each_capture_and_why(
+    tmp_path, monkeypatch, capsys
+):
+    """The run of 2026-12-28, as it would end now: OK beside UNCHECKED, Wayback answering."""
+    _add_archived_at(tmp_path, AT_1, 1)
+    _add_archived_at(tmp_path, AT_2, 2)
+    _add_archived_at(tmp_path, AT_3, 3)
+    _weekly(monkeypatch, {AT_1: ["ok"], AT_2: [403], AT_3: ["refused"]})
+    capsys.readouterr()
+    assert _check_archives(tmp_path) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[-2] == (
+        "3 attached capture(s): 1 OK, 0 ARCHIVE-LOST, 0 ARCHIVE-MISSING, 2 UNCHECKED, "
+        "0 NOT CHECKABLE"
+    )
+    warning = out[-1]
+    assert warning.startswith(
+        "::warning title=Archive check::2 capture(s) UNCHECKED: xr_src_0002 ("
+    )
+    assert "), xr_src_0003 (no answer in 4 sample(s); the last: " in warning
+    assert sum(line.startswith("::warning") for line in out) == 1
+
+
+def test_the_warning_escapes_what_would_cut_its_line():
+    report = pinmod.ArchiveReport(
+        xr_id="xr_src_0001",
+        citation="X",
+        fetcher="manual",
+        drift_key="sha256",
+        expected="a" * 64,
+        archive_url="https://web.archive.org/web/20260920190851/x",
+        timestamp="20260920190851",
+        status="unchecked",
+        detail="100% of\nit; its answers so far: not_served",
+        samples=[],
+    )
+    assert pinmod._unchecked_warning([report]) == (  # noqa: SLF001
+        "::warning title=Archive check::1 capture(s) UNCHECKED: xr_src_0001 "
+        "(100%25 of%0Ait; not_served)"
+    )
 
 
 def test_check_archives_json_is_the_reports_and_nothing_else(tmp_path, monkeypatch, capsys):
@@ -1117,7 +1165,9 @@ def test_check_archives_json_is_the_reports_and_nothing_else(tmp_path, monkeypat
         "status",
         "detail",
         "samples",
+        "acknowledged",
     }
+    assert reports[0]["acknowledged"] is None
     assert reports[0]["timestamp"] == AT_1
     assert reports[0]["expected"] == sha256_hex(BODY)
     assert [s["status"] for s in reports[0]["samples"]] == ["unreachable"] * 4
@@ -1240,7 +1290,8 @@ def test_check_archives_ends_on_its_own_verdicts_when_the_budget_runs_out(
     tmp_path, monkeypatch, capsys
 ):
     """Through the CLI, on the clock the run reads: a CDX 429 asking for an hour ends the run
-    with UNCHECKED lines, the counts line and exit 7, and no wait passes 25 minutes."""
+    with UNCHECKED lines, the counts line and the warning, exit 0 since Wayback answered, and no
+    wait passes the resamples' 20 minutes from the first pass's end at 5 s."""
     _add_archived_at(tmp_path, AT_3, 1)
     _add_archived_at(tmp_path, AT_2, 2)
     _weekly(monkeypatch, {AT_3: [404], AT_2: [404]})
@@ -1261,19 +1312,21 @@ def test_check_archives_ends_on_its_own_verdicts_when_the_budget_runs_out(
         clock[0] += seconds
 
     capsys.readouterr()
-    assert _check_archives(tmp_path, sleep_fn=sleep) == 7
+    assert _check_archives(tmp_path, sleep_fn=sleep) == 0
     out = capsys.readouterr().out
-    assert out.count("the CDX listing's Retry-After 3600 s exceeds the run's budget") == 2
-    assert out.splitlines()[-1] == (
+    assert out.count("the CDX listing's Retry-After 3600 s exceeds the run's budget") == 4
+    assert out.splitlines()[-2] == (
         "2 attached capture(s): 0 OK, 0 ARCHIVE-LOST, 0 ARCHIVE-MISSING, 2 UNCHECKED, "
         "0 NOT CHECKABLE"
     )
-    assert slept and all(start + seconds <= 25 * 60 for start, seconds in slept)
+    assert out.splitlines()[-1].startswith("::warning title=Archive check::2 capture(s) UNCHECKED")
+    assert slept and all(start + seconds <= 5 + 20 * 60 for start, seconds in slept)
 
 
 def test_check_archives_reads_the_budget_off_a_clock_that_moves(tmp_path, monkeypatch, capsys):
-    """Rounds 600 s apart, as a 429 asks: the third wait would end at 30 minutes. Only a clock
-    that moves with the waits refuses it, so this holds the CLI to the real one."""
+    """Rounds 600 s apart, as a 429 asks, from a first pass that ends at 0: the third wait would
+    end at 30 minutes, past the resamples' 20. Only a clock that moves with the waits refuses it,
+    so this holds the CLI to the real one. Every answer a 429, so Wayback answered nothing: 7."""
     _add_archived_at(tmp_path, AT_3, 1)
     _weekly(monkeypatch, {AT_3: [429]})
     real = pinmod._fetch_capture  # the fake just installed
@@ -1323,7 +1376,9 @@ def test_check_archives_stop_on_429_ends_the_run_at_the_first_429_and_says_so_la
     _three_with_a_429_at_the_second(tmp_path, monkeypatch, calls)
     capsys.readouterr()
     extra = ["--stop-on-429", "--json"] if as_json else ["--stop-on-429"]
-    assert _check_archives(tmp_path, *extra, sleep_fn=slept.append) == 7
+    # UNCHECKED alone, after Wayback answered about xr_src_0001: green, with the warning, and the
+    # ENDED line still last.
+    assert _check_archives(tmp_path, *extra, sleep_fn=slept.append) == 0
     captured = capsys.readouterr()
     lines = (captured.err if as_json else captured.out).splitlines()
     assert lines[2:] == [
@@ -1333,6 +1388,8 @@ def test_check_archives_stop_on_429_ends_the_run_at_the_first_429_and_says_so_la
         "                429 at xr_src_0002; its answers so far: none",
         "3 attached capture(s): 1 OK, 0 ARCHIVE-LOST, 0 ARCHIVE-MISSING, 2 UNCHECKED, "
         "0 NOT CHECKABLE",
+        "::warning title=Archive check::2 capture(s) UNCHECKED: xr_src_0002 (429 at xr_src_0002; "
+        "unreachable), xr_src_0003 (429 at xr_src_0002; none)",
         "ENDED: 429 at xr_src_0002",
     ]
     assert [re.search(r"/web/(\d{14})id_/", url).group(1) for _, url, _ in calls] == [AT_1, AT_2]
@@ -1407,7 +1464,7 @@ def test_check_archives_stop_on_429_goes_on_past_a_refused_connection(
     _add_archived_at(tmp_path, AT_2, 2)
     _weekly(monkeypatch, {AT_1: ["refused"], AT_2: ["ok"]})
     capsys.readouterr()
-    assert _check_archives(tmp_path, "--stop-on-429") == 7
+    assert _check_archives(tmp_path, "--stop-on-429") == 0  # UNCHECKED alone: the warning
     out = capsys.readouterr().out
     assert "UNCHECKED       xr_src_0001" in out and "OK              xr_src_0002" in out
     assert "Connection refused" in out
@@ -1474,7 +1531,7 @@ def test_the_ledger_manifest_is_what_pin_blobs_would_write(tmp_path, monkeypatch
     printed, written = _manifest_and_blobs(DATA, tmp_path, monkeypatch, capsys)
     assert printed.out.encode() == written
     xw = Crosswalk(DATA)
-    prelims = sorted(s.xr_id for s in xw.sources.values() if s.artifact.drift_key != "sha256")
+    prelims = sorted(s.xr_id for s in xw.sources.values() if pinmod.bytes_vary(s))
     assert prelims and all(x in printed.err for x in prelims)
     assert not any(x in printed.out for x in prelims)
 
@@ -1539,10 +1596,10 @@ def test_the_ledger_record_lists_every_pin_and_marks_the_prelims(capsys):
         source = xw.sources[xr_id]
         assert sha == source.artifact.sha256 and drift_key == source.artifact.drift_key
         assert citation == source.citation and fetched.endswith("Z")
-        assert kind == ("manifest" if drift_key == "sha256" else "record-only")
+        assert kind == ("record-only" if drift_key == "last_amended" else "manifest")
     record_only = sorted(line.split("  ")[1] for line in lines if "  record-only  " in line)
-    # The emitter's own predicate: the manifest leaves out every pin whose drift key isn't sha256.
-    left_out = sorted(s.xr_id for s in xw.sources.values() if s.artifact.drift_key != "sha256")
+    # The emitter's own predicate: the manifest leaves out every pin whose bytes vary per request.
+    left_out = sorted(s.xr_id for s in xw.sources.values() if pinmod.bytes_vary(s))
     assert record_only == left_out
 
 

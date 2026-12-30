@@ -118,7 +118,10 @@ Credibility = Literal[1, 2, 3, 4, 5, 6]
 # it — which moves only when a law amends that section. The hash is only advisory there.
 # "currency_date" was the uscode key until 2026-09-18, when the "laws in effect on" date it read
 # was shown to be site-wide rather than per-section; it is deliberately not accepted any more.
-DriftKey = Literal["sha256", "last_amended"]
+# "text_and_links": the sha256 of an HTML page's visible text and its links' targets
+# (`manual.text_and_links`), for a `manual` page whose markup churns while its text holds. The
+# artifact's sha256 is still the byte hash, so the pin stays in the manifest and in `pin blobs`.
+DriftKey = Literal["sha256", "last_amended", "text_and_links"]
 ArchiveService = Literal["wayback", "perma", "govinfo"]
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -186,6 +189,15 @@ class Artifact(XrModel):
     drift_key: DriftKey = "sha256"
     # The value re-fetching compares against: the sha256 again, or the source credit's latest date.
     drift_value: str
+
+
+class KnownFinding(XrModel):
+    """What rides on a check's report when an entry of data/acknowledged.json matches it: since
+    when the finding is known, until when, and why (`acknowledged.py`)."""
+
+    since: date
+    until: date
+    note: str
 
 
 class ArchiveCopy(XrModel):
@@ -284,4 +296,17 @@ class Source(XrModel):
                 f"{self.xr_id} carries verified_at {self.verified_at} but fetcher_verified is False"
             )
         check_public_url(self.canonical_url)
+        # The text-and-links hash reads HTML, and only `manual` has the reader for it.
+        if self.artifact.drift_key == "text_and_links":
+            if self.fetcher != "manual":
+                raise ValueError(
+                    f"{self.xr_id} has drift key text_and_links on fetcher {self.fetcher}; "
+                    "only manual pins take it"
+                )
+            media = self.artifact.media_type.split(";")[0].strip()
+            if media != "text/html":
+                raise ValueError(
+                    f"{self.xr_id} has drift key text_and_links on media type {media}; "
+                    "only text/html pins take it"
+                )
         return self

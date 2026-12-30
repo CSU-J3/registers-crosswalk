@@ -41,6 +41,11 @@ fallback on an HTTP 5xx as well was a further edit, and a live `check` on 2026-1
 pins' values. spec() and the mint path were not changed and could not be re-run while the pinned
 addresses were down.
 
+From 2026-10-26 every pinned address answered HTTP 404, which `check` took as the answer, so the
+temporary address went unread for nine weeks. The fallback moved to the undated address
+(`FALLBACK`), and `check` reads it after a 404 or a 410 as well. That edit reset VERIFIED again,
+until a live `check` of the four pins reads them through it.
+
 For a citation that must be byte-stable, pin the signed annual edition through the `govinfo`
 fetcher instead (`USCODE-{year}-title{t}`).
 """
@@ -65,9 +70,11 @@ DRIFT_KEY = "last_amended"
 # Dec. 16, 2014. The committed xr_src_0005 carries the same drift_value. Any further edit to spec()
 # or its parsing resets this to False — see the convention in docs/operations.md. The fallback
 # below was such an edit, and reading it on a 5xx another; the live `check` of 2026-10-20 (UTC)
-# through it is the run dated here.
-VERIFIED = True
-VERIFIED_AT = date(2026, 10, 20)
+# through it was the run dated here. Moving the fallback to the undated address, and reading it on
+# a 404 or a 410, was a third edit, so this is False until a live `check` reads the four pins
+# through the new address.
+VERIFIED = False
+VERIFIED_AT = None
 # The canonical URL has no version axis: it serves whatever OLRC currently publishes. Once the
 # section is amended, nothing can reproduce the pinned text except the archive copy, so a pin
 # without one is refused rather than written and regretted.
@@ -103,12 +110,13 @@ _DATE_SHAPED = re.compile(r"\b([A-Z][a-zA-Z]{1,4}\.?)\s+(\d{1,2}),\s+(\d{4})")
 # Maintenance" page (14,617 bytes against § 30116's 195,752), which has none.
 _SECTION_HEAD = re.compile(rb'<h3[^>]*\bclass="section-head"')
 # Where a pinned section is read while its own address is down. Observed 2026-10-19 (UTC): the
-# site's browse page says it "is currently operating in a temporary format" and serves each
-# section at /us/usc/119-118/t{title}/s{section}/. The four pinned sections read there carried one
-# section heading and one source-credit element each, as the pinned pages do, and the same latest
-# credit dates as their pins. No page read names the 119-118 segment, so it is kept as observed;
-# when the site moves on, a 404 there is FETCH_FAILED like any other.
-TEMPORARY = "https://uscode.house.gov/us/usc/119-118/t{title}/s{section}/"
+# site's browse page said it "is currently operating in a temporary format" and served each
+# section at /us/usc/119-118/t{title}/s{section}/, a path dated by its release point. By
+# 2026-12-28 the site was current through Pub. L. 119-162, and the undated form of the same path,
+# read that day for § 30116, served the section with its latest credit date 2014-12-16, the pin's
+# own value. So the fallback is the undated address, which doesn't go stale at the next release
+# point. A 404 there is FETCH_FAILED like any other.
+FALLBACK = "https://uscode.house.gov/us/usc/t{title}/s{section}/"
 _GRANULE = re.compile(r"[?&]req=granuleid:USC-prelim-title(\w+)-section([^&]+)")
 # The page's claim about its own currency: "laws in effect on September 17, 2026" on a pinned
 # page, "laws in effect through Public Law 119-120 (October 7, 2026)" on a temporary one.
@@ -176,11 +184,11 @@ def not_the_document(body: bytes) -> str | None:
 
 
 def fallback_url(url: str) -> str | None:
-    """The temporary-format address of a pinned section, which `check` reads when the pinned
-    address answers HTTP 5xx or serves something that is not the section. None for any URL that
-    is not one."""
+    """The undated address of a pinned section, which `check` reads when the pinned address
+    answers HTTP 5xx, 404 or 410, or serves something that is not the section. None for any URL
+    that is not one."""
     m = _GRANULE.search(url)
-    return None if m is None else TEMPORARY.format(title=m.group(1), section=m.group(2))
+    return None if m is None else FALLBACK.format(title=m.group(1), section=m.group(2))
 
 
 def stated_currency(body: bytes) -> str | None:

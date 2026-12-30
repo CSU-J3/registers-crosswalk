@@ -15,8 +15,8 @@
     "byte_length": 56603,
     "media_type": "text/html",
     "fetched_at": "2026-10-26T19:20:21.769401Z",
-    "drift_key": "sha256",
-    "drift_value": "9695d1a773f833ec60279f91a4b080f67b4c02a66ec0c55c62e8e4e93488438f"
+    "drift_key": "text_and_links",
+    "drift_value": "1a39572b9cb8f63ccbdcba72c0d6d32eb9ad47ba72858ddf951f0f90e8d88956"
   },
   "grade": {
     "reliability": "A",

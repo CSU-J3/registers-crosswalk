@@ -400,3 +400,16 @@ def test_rekey_twice_changes_nothing_the_second_time(tmp_path, capsys):
     assert _rekey(data, pins) == 0
     assert "is already keyed text_and_links" in capsys.readouterr().out
     assert path.read_bytes() == once
+
+
+def test_the_eight_rekeyed_pins_in_data_are_manual_html_in_the_manifest():
+    xw = Crosswalk(REPO / "data")
+    rekeyed = sorted(x for x, s in xw.sources.items() if s.artifact.drift_key == "text_and_links")
+    assert rekeyed == [
+        f"xr_src_{n}" for n in ("0157", "0158", "0162", "0165", "0166", "0213", "0223", "0230")
+    ]
+    for xr_id in rekeyed:
+        source = xw.sources[xr_id]
+        assert (source.fetcher, source.artifact.media_type) == ("manual", "text/html")
+        assert not bytes_vary(source)
+        assert source.artifact.drift_value != source.artifact.sha256

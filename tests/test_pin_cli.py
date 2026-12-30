@@ -1534,6 +1534,11 @@ def test_the_ledger_manifest_is_what_pin_blobs_would_write(tmp_path, monkeypatch
     prelims = sorted(s.xr_id for s in xw.sources.values() if pinmod.bytes_vary(s))
     assert prelims and all(x in printed.err for x in prelims)
     assert not any(x in printed.out for x in prelims)
+    # A pin re-keyed to its text and links keeps its bytes, and so its manifest line.
+    rekeyed = sorted(
+        s.xr_id for s in xw.sources.values() if s.artifact.drift_key == "text_and_links"
+    )
+    assert rekeyed and all(x in printed.out for x in rekeyed)
 
 
 def test_the_ledger_manifest_is_what_pin_blobs_would_write_with_a_capture_pin(

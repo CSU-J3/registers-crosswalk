@@ -25,5 +25,14 @@
     "acknowledged": "2026-12-29",
     "expires": "2027-03-29",
     "note": "the ORS archive host has not answered in the five weekly drift runs to 2026-12-28"
+  },
+  {
+    "xr_id": "xr_src_0165",
+    "check": "drift",
+    "status": "drift",
+    "value_seen": "78a5539f86959fad273f139f8277abbc33f9119b022e7b1c3f4aa5fa975499fe",
+    "acknowledged": "2026-12-29",
+    "expires": "2027-03-29",
+    "note": "footer names a new Secretary of State"
   }
 ]
